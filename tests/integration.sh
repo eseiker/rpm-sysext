@@ -99,7 +99,7 @@ step 'override and rollback'
 rs override remove -y nano
 no 'test -e /usr/bin/nano || rpm -q nano'
 ok 'zsh -c true && rpm -q zsh pcsc-lite tmux'
-[[ $(grep -c '^Complete!' <<<"$out") == 1 ]] || fail "not one transaction: $out"
+[[ $(grep -cx 'Running transaction' <<<"$out") == 1 ]] || fail "not one transaction: $out"
 rs rollback
 ok 'test -x /usr/bin/nano && rpm -q nano'
 refused rollback 999
