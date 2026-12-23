@@ -3,9 +3,24 @@
 rpm-ostree style package layering for bootc hosts, built from parts that are already there:
 `dnf` resolves and installs, `systemd-sysext` merges the result.
 
-    sudo ./rpm-sysext self-install
     sudo rpm-sysext install pcsc-lite zsh
     rpm-sysext status
+
+## Installing
+
+Packages for Fedora and Enterprise Linux 10 are in the
+[eseiker/rpm-sysext](https://copr.fedorainfracloud.org/coprs/eseiker/rpm-sysext/) COPR.
+
+On a running host, get the program once, and then let it manage itself as part of the layer:
+
+    sudo ./rpm-sysext self-install
+    sudo rpm-sysext install --copr eseiker/rpm-sysext rpm-sysext
+
+From then on `rpm-sysext upgrade` and image updates also update rpm-sysext.
+
+If you build your own image, install the package there, and run `sudo rpm-sysext self-install`
+once on each host. The copy in `/var/lib/rpm-sysext/bin`, which early boot uses, follows the
+package.
 
 ## How it works
 

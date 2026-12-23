@@ -18,7 +18,7 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
-      - run: shellcheck -e SC2016,SC2086 tests/integration.sh
+      - run: shellcheck -e SC2016,SC2086 tests/*.sh
 
   build:
     strategy:
@@ -59,7 +59,21 @@ jobs:
       - run: chmod +x rpm-sysext-${{ matrix.arch }}
       - run: sudo modprobe -a erofs overlay || true
       - run: sudo podman pull --quiet ${{ matrix.image }}
-      - run: sudo --preserve-env=GITHUB_ACTIONS tests/integration.sh ${{ matrix.image }} rpm-sysext-${{ matrix.arch }}
+      - run: mkdir rpm && sudo podman run --rm -v "$PWD:/src" -w /src --entrypoint /bin/sh ${{ matrix.image }} tests/build-rpm.sh rpm
+      - run: sudo --preserve-env=GITHUB_ACTIONS tests/integration.sh ${{ matrix.image }} rpm-sysext-${{ matrix.arch }} rpm/*.rpm
+
+  # Users get what COPR builds from a program that runs in early boot, so only build commits
+  # that passed. The secret is the project's custom webhook, ending in the package name.
+  copr:
+    if: github.event_name == 'push'
+    needs: [check, integration]
+    runs-on: ubuntu-24.04
+    steps:
+      - run: |
+          if [ -z "$COPR_WEBHOOK" ]; then echo "::notice::COPR_WEBHOOK is not set, not building"; exit; fi
+          curl -fsS -X POST "${COPR_WEBHOOK%/}/"
+        env:
+          COPR_WEBHOOK: ${{ secrets.COPR_WEBHOOK }}
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')

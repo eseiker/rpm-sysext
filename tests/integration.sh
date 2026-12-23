@@ -1,19 +1,20 @@
 #!/usr/bin/env bash
 # Runs rpm-sysext in a bootc image with systemd as init and a read-only /usr.
 #
-#   sudo tests/integration.sh IMAGE BINARY
+#   sudo tests/integration.sh IMAGE BINARY RPM
 #
 # The container's root is an overlay, so /usr has the same stacking depth as on a composefs
 # host. SELinux and image updates through bootc are not covered here.
 set -euo pipefail
 
-image=$1 binary=$(realpath "$2") name=rpm-sysext-test-$$
+image=$1 binary=$(realpath "$2") rpm=$(realpath "$3") name=rpm-sysext-test-$$
 engine=${ENGINE:-podman}
 
 cleanup() { $engine rm -fv "$name" >/dev/null 2>&1 || true; }
 trap cleanup EXIT
 
 $engine run -d --name "$name" --privileged --stop-signal SIGRTMIN+3 --volume /var --volume "$binary:/run-me:ro" \
+    --volume "$rpm:/rpm-sysext.rpm:ro" \
     ${ENGINE_ARGS:-} --entrypoint /bin/sh "$image" -c \
     'for u in NetworkManager systemd-resolved firewalld; do ln -sf /dev/null /etc/systemd/system/$u.service; done
      dns=$(cat /etc/resolv.conf); if [ -L /etc/resolv.conf ]; then rm /etc/resolv.conf; echo "$dns" >/etc/resolv.conf; fi
@@ -114,6 +115,12 @@ ok 'systemctl stop systemd-sysext && systemctl restart rpm-sysext-select && syst
 no 'command -v zsh'
 ok 'systemctl start rpm-sysext-rebuild'
 ok 'zsh -c true && systemctl is-active pcscd.socket'
+
+step 'the package updates the program'
+no 'test -e /usr/libexec/rpm-sysext'
+rs install -y /rpm-sysext.rpm
+ok 'cmp /usr/libexec/rpm-sysext /var/lib/rpm-sysext/bin/rpm-sysext && ! cmp /run-me /usr/libexec/rpm-sysext'
+ok 'test "$(realpath "$(command -v rpm-sysext)")" = /var/lib/rpm-sysext/bin/rpm-sysext'
 
 step 'the layer for the next image is built ahead'
 # Another image: the same files with one package less in the database.
