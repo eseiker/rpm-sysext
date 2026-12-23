@@ -214,26 +214,26 @@ pub fn boot_select() -> Result<()> {
     let pick = if request.is_empty() { current } else { exact.or(gens.first()) };
     let id = pick.map(|m| m.id);
 
-    if exact.is_none() && !request.is_empty() {
-        fs::create_dir_all("/run/rpm-sysext")?;
-        fs::write(BOOT_FLAG, "")?;
-        println!("no layer with the requested packages for base image {base}; building one later");
-    }
-    if pick.is_none() && !request.is_empty() {
-        // Leave /etc alone, the rebuild takes it from here.
-        return point_to(None);
-    }
     if id != st.current {
         println!(
             "using generation {} for base image {base}",
             id.map_or("-".into(), |i| i.to_string())
         );
     }
-    // Nothing is running yet, so /etc can follow before anything reads it.
-    if let Err(e) = switch(id, false) {
-        // Better a layer with incomplete configuration than none.
+    if pick.is_none() && !request.is_empty() {
+        // Leave /etc alone, the rebuild takes it from here.
+        point_to(None)?;
+    } else if let Err(e) = switch(id, false) {
+        // Nothing is running yet, so /etc can follow before anything reads it. If that fails,
+        // a layer with incomplete configuration is still better than none.
         eprintln!("updating /etc failed: {e:#}");
         point_to(id)?;
+    }
+    // Last, because `switch` clears it.
+    if exact.is_none() && !request.is_empty() {
+        fs::create_dir_all("/run/rpm-sysext")?;
+        fs::write(BOOT_FLAG, "")?;
+        println!("no layer with the requested packages for base image {base}; building one later");
     }
     Ok(())
 }

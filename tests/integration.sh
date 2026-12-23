@@ -141,13 +141,14 @@ ok 'rpm -q nano'
 # Back on the other image after a change: its old layer is used until a new one is built.
 boot /var/next
 complete
-rs uninstall -y words
-no 'test -e /usr/share/dict/words'
+no 'command -v dos2unix'
+rs install -y dos2unix
 boot
 # `journalctl -b` does not tell apart the boots of a container.
 ok 'journalctl _SYSTEMD_INVOCATION_ID="$(systemctl show -P InvocationID systemd-sysext)" | grep "Using extensions" | head -n 1 | grep ", "'
 ok 'for i in $(seq 120); do test -e /run/rpm-sysext/stale || exit 0; sleep 1; done; exit 1'
-ok 'zsh -c true && ! test -e /usr/share/dict/words'
+ok 'zsh -c true && command -v dos2unix'
+rs uninstall -y words dos2unix
 ok 'rm -rf /var/next'
 
 step 'copr'
