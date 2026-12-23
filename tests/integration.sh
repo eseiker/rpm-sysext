@@ -127,7 +127,7 @@ ok 'rpm-sysext status | grep "for the next image"'
 [[ $(box cat /etc/rpm-sysext/generation) == "$old" ]] || fail 'prepare changed the running system'
 complete() {
     no 'test -e /run/rpm-sysext/stale'
-    no 'journalctl -b -u rpm-sysext-rebuild | grep Starting'
+    ok 'test -z "$(systemctl show -P ExecMainStartTimestamp rpm-sysext-rebuild)"'
     ok 'zsh -c true && test -e /usr/share/dict/words && systemctl is-active pcscd.socket'
 }
 boot /var/next
@@ -144,7 +144,8 @@ complete
 rs uninstall -y words
 no 'test -e /usr/share/dict/words'
 boot
-ok 'journalctl -b -u systemd-sysext | grep "Using extensions" | head -n 1 | grep ", "'
+# `journalctl -b` does not tell apart the boots of a container.
+ok 'journalctl _SYSTEMD_INVOCATION_ID="$(systemctl show -P InvocationID systemd-sysext)" | grep "Using extensions" | head -n 1 | grep ", "'
 ok 'for i in $(seq 120); do test -e /run/rpm-sysext/stale || exit 0; sleep 1; done; exit 1'
 ok 'zsh -c true && ! test -e /usr/share/dict/words'
 ok 'rm -rf /var/next'
