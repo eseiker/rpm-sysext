@@ -71,7 +71,12 @@ jobs:
     steps:
       - run: |
           if [ -z "$COPR_WEBHOOK" ]; then echo "::notice::COPR_WEBHOOK is not set, not building"; exit; fi
-          curl -fsS -X POST "${COPR_WEBHOOK%/}/"
+          # However it was pasted: with a line break, as a curl command, without the package
+          url=$(grep -oE 'https://[^[:space:]"<>]+' <<<"$COPR_WEBHOOK" | head -n 1)
+          url=${url%/}
+          url=${url%/rpm-sysext}/rpm-sysext/
+          echo "::add-mask::$url"
+          curl -fsS -X POST "$url"
         env:
           COPR_WEBHOOK: ${{ secrets.COPR_WEBHOOK }}
 
