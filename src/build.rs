@@ -1,5 +1,7 @@
 //! Builds a generation. Runs in a child process because it rearranges its own mounts.
+use crate::db::{self, Database, Pkgs};
 use crate::sandbox::{self, Layout};
+use crate::solver::{self, Options, Solver};
 use crate::state::*;
 use crate::util::*;
 use anyhow::{bail, Context, Result};
@@ -23,55 +25,55 @@ pub struct Job {
 /// Files whose lines are merged by key instead of being replaced.
 pub const MERGED: &[&str] = &["passwd", "group", "shadow", "gshadow", "subuid", "subgid", "shells"];
 
-type Pkgs = BTreeMap<String, String>;
-
 pub fn main(work: &Path) -> Result<()> {
     let job: Job = read_json(&work.join("job.json"))?.context("missing job")?;
     sandbox::enter_private_mounts()?;
     sandbox::reveal_base()?;
     sandbox::assert_usr_locked()?;
     let base_id = sandbox::base_id()?;
-    let l = sandbox::setup(work)?;
+    let (db, solver) = (db::host()?, solver::host()?);
+    let l = sandbox::setup(work, solver.caches())?;
 
     if let Some(prev) = &job.previous {
-        forget_previous_etc(prev)?;
+        forget_previous_etc(prev, solver)?;
     }
 
-    let before = installed()?;
-    let dnf = Dnf::new(&job)?;
+    let before = db.installed()?;
     let r = &job.request;
+    let o = Options {
+        refresh: job.refresh,
+        cache_only: job.cache_only,
+        extra: r.solver_options.clone(),
+    };
     // An image update may have dropped the package on its own.
-    let remove: Vec<_> = r.override_remove.iter().filter(|p| provided(p)).cloned().collect();
+    let remove: Vec<_> = r.override_remove.iter().filter(|p| db.provides(p)).cloned().collect();
     if !remove.is_empty() {
-        dnf.run("remove", &["--setopt=clean_requirements_on_remove=False".into()], &remove)?;
+        solver.remove(&o, &remove)?;
     }
-    let (repl_files, repl_names) = split_local(&r.override_replace);
-    if !repl_names.is_empty() {
-        dnf.run("upgrade", &[], &repl_names)?;
+    let (files, names): (Vec<_>, Vec<_>) =
+        r.override_replace.iter().cloned().partition(|s| s.starts_with('/'));
+    if !names.is_empty() {
+        solver.update(&o, &names)?;
     }
-    if !repl_files.is_empty() {
-        dnf.run("install", &["--allowerasing".into()], &repl_files)?;
+    if !files.is_empty() {
+        solver.replace(&o, &files)?;
     }
 
-    // Everything the image ships stays as it is: hide newer versions from the solver, so it
-    // picks versions that fit the image or fails, instead of upgrading the image piecemeal.
-    let locked = installed()?;
+    // From here on, everything the image ships stays as it is.
+    let locked = db.installed()?;
     let (mut inactive, mut specs): (Vec<_>, Vec<_>) =
-        r.packages.iter().cloned().partition(|p| provided(p));
+        r.packages.iter().cloned().partition(|p| db.provides(p));
     for (name, file) in &r.local {
-        if provided(name) {
+        if db.provides(name) {
             inactive.push(file.clone());
         } else {
             specs.push(format!("{ROOT}/local/{file}"));
         }
     }
     if !specs.is_empty() {
-        let mut names: Vec<_> =
-            locked.keys().filter_map(|k| k.rsplit_once('.')).map(|k| k.0).collect();
-        names.dedup();
-        dnf.run("install", &[format!("--exclude={}", names.join(","))], &specs)?;
+        solver.install(&o, &specs, &locked)?;
     }
-    let after = installed()?;
+    let after = db.installed()?;
     for (k, v) in &locked {
         if after.get(k) != Some(v) {
             bail!(
@@ -90,39 +92,12 @@ pub fn main(work: &Path) -> Result<()> {
         inactive,
         ..Default::default()
     };
-    scan_usr(&l, &mut m)?;
-    collect_etc(&l, &mut m)?;
-    collect_var(&l)?;
+    scan_usr(&l, &mut m, db)?;
+    collect_etc(&l, &mut m, db, solver)?;
+    collect_var(&l, &[solver.caches(), solver.private_var(), db.private_var()].concat())?;
     m.packages = packages;
     write_image(&l, work, &m.build)?;
     write_json(&work.join("manifest.json"), &m)
-}
-
-fn split_local(specs: &[String]) -> (Vec<String>, Vec<String>) {
-    specs.iter().cloned().partition(|s| s.starts_with('/'))
-}
-
-/// Does an installed package already satisfy this request? Globs and groups are left to dnf.
-fn provided(spec: &str) -> bool {
-    !spec.starts_with('@')
-        && !spec.contains(['*', '?', '['])
-        && Command::new("rpm")
-            .args(["-q", "--whatprovides", spec])
-            .output()
-            .is_ok_and(|o| o.status.success())
-}
-
-fn installed() -> Result<Pkgs> {
-    let s = output(Command::new("rpm").args(["-qa", "--qf", "%{NAME}.%{ARCH}\t%{EVR}\n"]))?;
-    let mut out: Pkgs = BTreeMap::new();
-    for (k, v) in s.lines().filter_map(|l| l.split_once('\t')) {
-        if k.starts_with("gpg-pubkey.") {
-            continue;
-        }
-        // Install-only packages can be there more than once.
-        out.entry(k.into()).and_modify(|e| *e = format!("{e},{v}")).or_insert_with(|| v.into());
-    }
-    Ok(out)
 }
 
 pub fn diff(a: &Pkgs, b: &Pkgs) -> PkgDiff {
@@ -146,56 +121,13 @@ pub fn diff(a: &Pkgs, b: &Pkgs) -> PkgDiff {
     d
 }
 
-pub fn dnf_program() -> Result<&'static str> {
-    ["dnf5", "dnf"]
-        .into_iter()
-        .find(|p| Path::new("/usr/bin").join(p).exists())
-        .context("neither dnf5 nor dnf is installed in the base image")
-}
-
-struct Dnf {
-    program: &'static str,
-    options: Vec<String>,
-}
-
-impl Dnf {
-    fn new(job: &Job) -> Result<Self> {
-        let mut options = vec!["-y".to_string(), "--setopt=keepcache=True".into()];
-        if job.refresh {
-            options.push("--refresh".into());
-        }
-        if job.cache_only {
-            options.push("--cacheonly".into());
-        }
-        options.extend(job.request.dnf_options.iter().cloned());
-        Ok(Dnf { program: dnf_program()?, options })
-    }
-
-    fn run(&self, verb: &str, extra: &[String], specs: &[String]) -> Result<()> {
-        // Own pid namespace: scriptlets cannot see or signal host processes, and with /run
-        // hidden they cannot talk to the host's systemd either.
-        const EXEC: &str =
-            "mount --bind /proc/sys /proc/sys && mount -o remount,bind,ro /proc/sys && exec \"$@\"";
-        run(Command::new("unshare")
-            .args(["--pid", "--fork", "--kill-child", "--mount-proc"])
-            .args(["/bin/sh", "-c", EXEC, "sh", self.program, verb])
-            .args(&self.options)
-            .args(extra)
-            .arg("--")
-            .args(specs)
-            .env("SYSTEMD_OFFLINE", "1")
-            .env("HOME", "/root"))
-        .map_err(|_| anyhow::anyhow!("`{} {verb} {}` failed", self.program, specs.join(" ")))
-    }
-}
-
 /// Start from an /etc without the files of the running generation, so that the result does
 /// not depend on what was installed before. Files the user has edited are theirs and stay.
 ///
 /// Repository definitions stay: with a layered `epel-release`, the packages requested next to
 /// it can only be found through the files it installed.
-fn forget_previous_etc(prev: &Manifest) -> Result<()> {
-    for (rel, e) in prev.etc.iter().rev().filter(|(r, _)| !is_repo_config(r)) {
+fn forget_previous_etc(prev: &Manifest, solver: &dyn Solver) -> Result<()> {
+    for (rel, e) in prev.etc.iter().rev().filter(|(r, _)| !solver.is_repo_config(r)) {
         let p = Path::new("/etc").join(rel);
         if *e == EtcEntry::Dir {
             let _ = fs::remove_dir(&p);
@@ -206,17 +138,8 @@ fn forget_previous_etc(prev: &Manifest) -> Result<()> {
     Ok(())
 }
 
-fn is_repo_config(rel: &str) -> bool {
-    ["yum.repos.d/", "pki/rpm-gpg/", "dnf/", "yum/"].iter().any(|d| rel.starts_with(d))
-}
-
-fn scan_usr(l: &Layout, m: &mut Manifest) -> Result<()> {
+fn scan_usr(l: &Layout, m: &mut Manifest, db: &dyn Database) -> Result<()> {
     let usr = l.image.join("usr");
-    // Which package a file is from tells later whether it changed.
-    let owner = |path: String| -> Result<String> {
-        let o = Command::new("rpm").args(["-qf", "--qf", "%{NVRA}\n", &path]).output()?;
-        Ok(String::from_utf8_lossy(&o.stdout).lines().next().unwrap_or("").to_string())
-    };
     for (dir, what) in [
         ("lib/systemd/system", 0),
         ("lib/tmpfiles.d", 1),
@@ -232,7 +155,8 @@ fn scan_usr(l: &Layout, m: &mut Manifest) -> Result<()> {
                 continue;
             }
             let name = e.file_name().to_string_lossy().into_owned();
-            let by = owner(format!("/usr/{dir}/{name}"))?;
+            // Tells later whether the file changed.
+            let by = db.owner(&Path::new("/usr").join(dir).join(&name))?.unwrap_or_default();
             match what {
                 0 => drop(m.units.insert(name, by)),
                 1 => m.tmpfiles.push(name),
@@ -247,15 +171,15 @@ fn scan_usr(l: &Layout, m: &mut Manifest) -> Result<()> {
     Ok(())
 }
 
-fn skip_etc(rel: &str) -> bool {
+fn skip_etc(rel: &str, db: &dyn Database) -> bool {
     matches!(rel, "ld.so.cache" | ".pwd.lock" | ".updated" | "mtab" | "resolv.conf" | "machine-id")
         || (rel.ends_with('-') && MERGED.contains(&&rel[..rel.len() - 1]))
-        || [".rpmnew", ".rpmorig", ".rpmsave"].iter().any(|s| rel.ends_with(s))
+        || db.is_leftover(rel)
 }
 
 /// Split what happened to /etc into new entries (stored with the generation), added lines
 /// in account databases, and everything else, which we refuse to apply behind the user's back.
-fn collect_etc(l: &Layout, m: &mut Manifest) -> Result<()> {
+fn collect_etc(l: &Layout, m: &mut Manifest, db: &dyn Database, solver: &dyn Solver) -> Result<()> {
     let out = l.work.join("etc");
     fs::create_dir_all(&out)?;
     let lines = l.work.join("lines");
@@ -272,7 +196,7 @@ fn collect_etc(l: &Layout, m: &mut Manifest) -> Result<()> {
         let e = e?;
         let rel = e.path().strip_prefix(&l.etc_upper)?.to_string_lossy().into_owned();
         let meta = e.path().symlink_metadata()?;
-        if is_whiteout(&meta) || skip_etc(&rel) {
+        if is_whiteout(&meta) || skip_etc(&rel, db) {
             continue;
         }
         let host = l.etc_host.join(&rel);
@@ -313,13 +237,13 @@ fn collect_etc(l: &Layout, m: &mut Manifest) -> Result<()> {
     if policy {
         eprintln!("warning: the layer contains SELinux policy modules; they are not loaded");
     }
-    // Repository files that were left in place and that rpm saw no need to write again.
-    for (rel, was) in prev.iter().filter(|(r, _)| is_repo_config(r)) {
+    // Repository files that were left in place and that the transaction saw no need to write again.
+    for (rel, was) in prev.iter().filter(|(r, _)| solver.is_repo_config(r)) {
         if m.etc.contains_key(rel) {
             continue;
         }
         let now = Path::new("/etc").join(rel);
-        let owned = Command::new("rpm").arg("-qf").arg(&now).output()?.status.success();
+        let owned = db.owner(&now)?.is_some();
         if !owned || !crate::etc::matches(&l.etc_host.join(rel), was)? {
             continue;
         }
@@ -334,16 +258,11 @@ fn collect_etc(l: &Layout, m: &mut Manifest) -> Result<()> {
 }
 
 /// Keep what packages created in /var; caches and logs of the build itself are dropped.
-fn collect_var(l: &Layout) -> Result<()> {
+fn collect_var(l: &Layout, private: &[&str]) -> Result<()> {
     let out = l.work.join("var.new");
     fs::create_dir_all(&out)?;
     let skip = [
-        "cache/dnf",
-        "cache/libdnf5",
         "cache/ldconfig",
-        "lib/dnf",
-        "lib/rpm",
-        "lib/rpm-state",
         "lib/rpm-sysext",
         "lib/systemd/catalog",
         "tmp",
@@ -356,7 +275,7 @@ fn collect_var(l: &Layout) -> Result<()> {
         let e = e?;
         let rel = e.path().strip_prefix(&l.var)?.to_path_buf();
         let s = rel.to_string_lossy();
-        if skip.contains(&s.as_ref()) {
+        if skip.iter().chain(private).any(|p| *p == s) {
             if e.file_type().is_dir() {
                 it.skip_current_dir();
             }
@@ -429,6 +348,9 @@ fn write_image(l: &Layout, work: &Path, build: &str) -> Result<()> {
             mknod(w, SFlag::S_IFCHR, Mode::empty(), 0)
                 .with_context(|| format!("hiding {}", w.display()))?;
         }
+    }
+    if !["/usr/bin/mkfs.erofs", "/usr/sbin/mkfs.erofs"].iter().any(|p| Path::new(p).exists()) {
+        return Ok(()); // The directory itself becomes the layer.
     }
     run(Command::new("mkfs.erofs")
         .args(["--quiet", "-zlz4"])

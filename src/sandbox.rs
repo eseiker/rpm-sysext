@@ -55,21 +55,10 @@ pub fn assert_usr_locked() -> Result<()> {
     Ok(())
 }
 
-/// Path of the rpm database inside the booted image.
-fn rpmdb() -> Result<PathBuf> {
-    for d in ["/usr/lib/sysimage/rpm", "/usr/share/rpm"] {
-        let p = Path::new(d).join("rpmdb.sqlite");
-        if p.exists() {
-            return Ok(p);
-        }
-    }
-    bail!("no rpm database found in /usr")
-}
-
 /// Identity of the base image. Layers are only valid for the package set they were built on.
 /// Must be called with no extension merged on /usr.
 pub fn base_id() -> Result<String> {
-    Ok(crate::util::sha256(&rpmdb()?)?[..16].to_string())
+    Ok(crate::util::sha256(&crate::db::host()?.file()?)?[..16].to_string())
 }
 
 const LABEL: &str = "security.selinux";
@@ -141,7 +130,7 @@ impl Layout {
 
 /// Mount everything. After this returns, host /var is only reachable through the paths in
 /// `Layout`, which keep working because they were opened below a bind of the work directory.
-pub fn setup(work_on_host: &Path) -> Result<Layout> {
+pub fn setup(work_on_host: &Path, caches: &[&str]) -> Result<Layout> {
     let l = Layout::new(work_on_host);
     for d in [&l.image, &l.etc_host, &l.var] {
         fs::create_dir_all(d)?;
@@ -161,12 +150,10 @@ pub fn setup(work_on_host: &Path) -> Result<Layout> {
     }
 
     populate_var(&l.var)?;
-    // Persistent dnf caches and saved local packages stay visible inside.
-    for (host, inside) in [
-        ("cache/dnf", "cache/dnf"),
-        ("cache/libdnf5", "cache/libdnf5"),
-        ("local", "lib/rpm-sysext/local"),
-    ] {
+    // Downloads and saved local packages stay visible inside.
+    let mut shared: Vec<_> = caches.iter().map(|c| (*c, *c)).collect();
+    shared.push(("local", "lib/rpm-sysext/local"));
+    for (host, inside) in shared {
         let (src, dst) = (crate::state::root(host), l.var.join(inside));
         fs::create_dir_all(&src)?;
         fs::create_dir_all(&dst)?;

@@ -12,7 +12,8 @@ rpm-ostree style package layering for bootc hosts, built from parts that are alr
 A build runs the real `dnf` in a private mount namespace, where `/usr`, `/etc` and `/opt` are
 writable overlays on the booted image and `/var`, `/run` and `/tmp` are scratch. Scriptlets,
 presets, file ownership, capabilities and the rpm database all behave as on a normal system.
-What ends up in the overlay is the layer: an EROFS image that systemd merges over `/usr`.
+What ends up in the overlay is the layer, which systemd merges over `/usr`: an EROFS image, or
+a plain directory if the base image has no `mkfs.erofs`.
 
 Scriptlets cannot reach the running system: it has its own pid namespace, `/run` is hidden,
 and `/sys` and `/proc/sys` are read-only.
@@ -68,8 +69,18 @@ CHROOT` overrides that.
 
 ## Requirements
 
-dnf 4 or dnf 5, systemd 257 or later, `mkfs.erofs`, util-linux, and `/var` on a file system
+dnf 4 or dnf 5, systemd 257 or later, util-linux, and `/var` on a file system
 that supports overlayfs upper layers (ext4, btrfs, xfs with ftype=1).
+
+## Status
+
+New, and tested in virtual machines and containers more than on real hosts. CI runs
+`tests/integration.sh` on AlmaLinux Kitten 10 (dnf 4) and Fedora 44 (dnf 5), on x86_64 and
+aarch64. If a layer gets in the way, `rpm-sysext reset` goes back to the plain image.
+
+The package database (`src/db.rs`) and the program that resolves dependencies (`src/solver.rs`)
+are separate on purpose, so that zypper or apt-rpm can be added next to dnf, and dpkg or pacman
+next to rpm.
 
 ## Building
 

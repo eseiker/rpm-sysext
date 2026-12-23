@@ -24,8 +24,9 @@ pub struct Request {
     pub local: BTreeMap<String, String>,
     pub override_remove: Vec<String>,
     pub override_replace: Vec<String>,
-    /// Extra dnf options that later rebuilds need too (`--enablerepo`, `--setopt`, ...).
-    pub dnf_options: Vec<String>,
+    /// Extra solver options that later rebuilds need too (`--enablerepo`, `--setopt`, ...).
+    #[serde(alias = "dnf_options")]
+    pub solver_options: Vec<String>,
 }
 
 impl Request {
@@ -105,6 +106,16 @@ impl State {
 
 pub fn gen_dir(id: u64) -> PathBuf {
     root("generations").join(id.to_string())
+}
+
+/// The layer is an image, or a plain directory where the base image has no mkfs.erofs.
+pub fn layer(id: u64) -> PathBuf {
+    let raw = gen_dir(id).join("layer.raw");
+    if raw.exists() {
+        raw
+    } else {
+        gen_dir(id).join("layer")
+    }
 }
 
 pub fn load_generation(id: u64) -> Result<Manifest> {

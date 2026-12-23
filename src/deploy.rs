@@ -24,24 +24,27 @@ pub fn print_base_id() -> Result<()> {
     Ok(())
 }
 
-fn link() -> std::path::PathBuf {
-    Path::new(EXTENSIONS).join(format!("{EXT}.raw"))
-}
-
+/// Put the layer where systemd-sysext looks for extensions.
 fn point_to(id: Option<u64>) -> Result<()> {
-    fs::create_dir_all(EXTENSIONS)?;
-    match id {
-        None => {
-            if exists(&link()) {
-                fs::remove_file(link())?;
-            }
+    let dir = Path::new(EXTENSIONS);
+    fs::create_dir_all(dir)?;
+    let (image, tree) = (dir.join(format!("{EXT}.raw")), dir.join(EXT));
+    let target = id.map(layer);
+    let link = match &target {
+        Some(t) if t.extension().is_some() => Some(&image),
+        Some(_) => Some(&tree),
+        None => None,
+    };
+    for l in [&image, &tree] {
+        if Some(l) != link && exists(l) {
+            fs::remove_file(l)?;
         }
-        Some(id) => {
-            let tmp = Path::new(EXTENSIONS).join(format!(".{EXT}.new"));
-            let _ = fs::remove_file(&tmp);
-            std::os::unix::fs::symlink(gen_dir(id).join("layer.raw"), &tmp)?;
-            fs::rename(&tmp, link())?;
-        }
+    }
+    if let (Some(link), Some(target)) = (link, target) {
+        let tmp = dir.join(format!(".{EXT}.new"));
+        let _ = fs::remove_file(&tmp);
+        std::os::unix::fs::symlink(target, &tmp)?;
+        fs::rename(&tmp, link)?;
     }
     Ok(())
 }

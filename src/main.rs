@@ -1,8 +1,10 @@
 mod build;
 mod copr;
+mod db;
 mod deploy;
 mod etc;
 mod sandbox;
+mod solver;
 mod state;
 mod util;
 
@@ -252,7 +254,7 @@ fn need_root() -> Result<()> {
 }
 
 fn passthrough(verb: &str, p: Pass) -> Result<()> {
-    Err(Command::new(build::dnf_program()?).arg(verb).args(p.args).exec().into())
+    Err(Command::new(solver::host()?.program()).arg(verb).args(p.args).exec().into())
 }
 
 fn real_main() -> Result<()> {
@@ -359,7 +361,7 @@ fn privileged(cmd: Cmd) -> Result<()> {
                 bail!("nothing to do; use --rollback or --repomd");
             }
             if repomd {
-                for d in ["cache/dnf", "cache/libdnf5"] {
+                for d in solver::host()?.caches() {
                     let _ = fs::remove_dir_all(root(d));
                 }
             }
@@ -376,7 +378,7 @@ fn privileged(cmd: Cmd) -> Result<()> {
             CoprCmd::Remove { project } => copr::remove(&project),
             CoprCmd::List => copr::list(),
         },
-        Cmd::RefreshMd => run(Command::new(build::dnf_program()?).args(["makecache", "--refresh"])),
+        Cmd::RefreshMd => solver::host()?.refresh_metadata(),
         Cmd::SelfInstall => deploy::self_install(),
         Cmd::SelfUninstall { assumeyes } => {
             if !assumeyes && !confirm("Remove every layer and rpm-sysext itself?")? {
@@ -399,31 +401,31 @@ fn add_options(r: &mut Request, d: &DnfOpts) {
         [("enablerepo", &d.enablerepo), ("disablerepo", &d.disablerepo), ("setopt", &d.setopt)]
     {
         for v in vals {
-            push_unique(&mut r.dnf_options, format!("--{flag}={v}"));
+            push_unique(&mut r.solver_options, format!("--{flag}={v}"));
         }
     }
 }
 
-/// Copy a local or remote .rpm into our store, so that rebuilds do not depend on the original.
+/// Copy a local or remote package file into our store, so that rebuilds do not depend on the original.
 fn import_rpm(spec: &str) -> Result<Option<(String, String)>> {
-    if !spec.ends_with(".rpm") {
+    let db = db::host()?;
+    if !spec.ends_with(db.suffix()) {
         return Ok(None);
     }
     let dir = root("local");
     fs::create_dir_all(&dir)?;
-    let tmp = dir.join(".incoming.rpm");
+    let tmp = dir.join(format!(".incoming{}", db.suffix()));
     if spec.starts_with("https://") || spec.starts_with("http://") {
         run(curl().args(["--progress-bar", "-o"]).arg(&tmp).args(["--", spec]))?;
     } else {
         fs::copy(spec, &tmp).with_context(|| format!("reading {spec}"))?;
     }
-    let q = output(Command::new("rpm").args(["-qp", "--qf", "%{NAME}\t%{NVRA}.rpm"]).arg(&tmp))?;
-    let (name, file) = q.split_once('\t').context("not an rpm")?;
+    let (name, file) = db.identify(&tmp).with_context(|| format!("reading {spec}"))?;
     if file.contains('/') {
         bail!("{spec}: bad package name");
     }
-    fs::rename(&tmp, dir.join(file))?;
-    Ok(Some((name.into(), file.into())))
+    fs::rename(&tmp, dir.join(&file))?;
+    Ok(Some((name, file)))
 }
 
 fn add_requested(r: &mut Request, specs: &[String]) -> Result<()> {
@@ -560,9 +562,12 @@ fn build_and_apply(
         fs::remove_dir_all(&g)?;
     }
     fs::create_dir_all(&g)?;
-    for (from, to) in
-        [("layer.raw", "layer.raw"), ("etc", "etc"), ("lines", "lines"), ("var.new", "var")]
-    {
+    let layer = if work.join("layer.raw").exists() {
+        ("layer.raw", "layer.raw")
+    } else {
+        ("image", "layer")
+    };
+    for (from, to) in [layer, ("etc", "etc"), ("lines", "lines"), ("var.new", "var")] {
         fs::rename(work.join(from), g.join(to)).with_context(|| format!("storing {to}"))?;
     }
     write_json(&g.join("manifest.json"), &m)?;
@@ -642,7 +647,7 @@ fn prune(keep: usize) -> Result<()> {
             fs::remove_dir_all(gen_dir(m.id))?;
         }
     }
-    // Saved .rpm files that no remaining generation refers to.
+    // Saved package files that no remaining generation refers to.
     let mut used: Vec<String> = Vec::new();
     for r in generations()?.into_iter().map(|m| m.request).chain([Request::load()?]) {
         used.extend(r.local.into_values());
