@@ -3,7 +3,7 @@
 //! packages is a separate choice, see `solver`.
 use crate::util::*;
 use anyhow::{bail, Context, Result};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -16,6 +16,8 @@ pub trait Database {
     fn installed(&self) -> Result<Pkgs>;
     /// Does an installed package satisfy this request? Patterns are left to the solver.
     fn provides(&self, spec: &str) -> bool;
+    /// The names of the installed packages behind these requests and of all that need them.
+    fn with_dependents(&self, specs: &[String]) -> Result<BTreeSet<String>>;
     /// The package, with version, that a file is from.
     fn owner(&self, path: &Path) -> Result<Option<String>>;
     /// File name suffix of packages.
@@ -41,6 +43,14 @@ pub fn package_name(key: &str) -> &str {
 
 struct Rpm;
 
+/// The names of the installed packages in the output of a failed `rpm -e --test`:
+/// `x >= 1 is needed by (installed) name-epoch:version-release.arch`
+fn needed_by(text: &str) -> impl Iterator<Item = &str> {
+    text.lines()
+        .filter_map(|l| l.split_once(" is needed by (installed) "))
+        .filter_map(|(_, nevra)| nevra.trim().rsplitn(3, '-').nth(2))
+}
+
 impl Database for Rpm {
     fn file(&self) -> Result<PathBuf> {
         ["/usr/lib/sysimage/rpm", "/usr/share/rpm"]
@@ -64,12 +74,45 @@ impl Database for Rpm {
     }
 
     fn provides(&self, spec: &str) -> bool {
+        let ask = |args: &[&str]| {
+            Command::new("rpm").args(args).output().is_ok_and(|o| o.status.success())
+        };
         !spec.starts_with('@')
             && !spec.contains(['*', '?', '['])
-            && Command::new("rpm")
-                .args(["-q", "--whatprovides", spec])
-                .output()
-                .is_ok_and(|o| o.status.success())
+            // The first form also knows `name.arch` and `name-version`.
+            && (ask(&["-q", spec]) || ask(&["-q", "--whatprovides", spec]))
+    }
+
+    fn with_dependents(&self, specs: &[String]) -> Result<BTreeSet<String>> {
+        let mut names = BTreeSet::new();
+        for s in specs {
+            let ask = |args: &[&str]| -> Result<Option<String>> {
+                let o =
+                    Command::new("rpm").args(["-q", "--qf", "%{NAME}\n"]).args(args).output()?;
+                Ok(o.status.success().then(|| String::from_utf8_lossy(&o.stdout).into_owned()))
+            };
+            let found = match ask(&[s])? {
+                Some(n) => n,
+                None => ask(&["--whatprovides", s])?.with_context(|| format!("{s} not found"))?,
+            };
+            names.extend(found.lines().map(String::from));
+        }
+        loop {
+            let o = Command::new("rpm")
+                .args(["-e", "--test", "--allmatches"])
+                .args(&names)
+                .env("LC_ALL", "C")
+                .output()?;
+            if o.status.success() {
+                return Ok(names);
+            }
+            let text = String::from_utf8_lossy(&o.stderr);
+            let before = names.len();
+            names.extend(needed_by(&text).map(String::from));
+            if names.len() == before {
+                bail!("looking for dependents failed: {}", text.trim());
+            }
+        }
     }
 
     fn owner(&self, path: &Path) -> Result<Option<String>> {
@@ -95,5 +138,17 @@ impl Database for Rpm {
 
     fn private_var(&self) -> &'static [&'static str] {
         &["lib/rpm", "lib/rpm-state"]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn needed_by() {
+        let text = "error: Failed dependencies:
+\tglib2 >= 2.80.4 is needed by (installed) NetworkManager-1:1.58.0-1.el10.x86_64
+\tnano = 8.7.1-2.fc44 is needed by (installed) nano-default-editor-8.7.1-2.fc44.noarch\n";
+        let names: Vec<_> = super::needed_by(text).collect();
+        assert_eq!(names, ["NetworkManager", "nano-default-editor"]);
     }
 }

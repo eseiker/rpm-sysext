@@ -1,5 +1,5 @@
 //! Builds a generation. Runs in a child process because it rearranges its own mounts.
-use crate::db::{self, Database, Pkgs};
+use crate::db::{self, package_name, Database, Pkgs};
 use crate::next::NextImage;
 use crate::sandbox::{self, Layout};
 use crate::solver::{self, Options, Solver};
@@ -52,32 +52,56 @@ pub fn main(work: &Path) -> Result<()> {
     };
     // An image update may have dropped the package on its own.
     let remove: Vec<_> = r.override_remove.iter().filter(|p| db.provides(p)).cloned().collect();
-    if !remove.is_empty() {
-        solver.remove(&o, &remove)?;
-    }
     let (files, names): (Vec<_>, Vec<_>) =
         r.override_replace.iter().cloned().partition(|s| s.starts_with('/'));
+    // What the image has by itself is not installed again.
+    let split = |requests: Vec<(String, String)>| -> (Vec<_>, Vec<_>) {
+        requests.into_iter().partition(|(name, _)| db.provides(name))
+    };
+    let specs = |v: Vec<(String, String)>| v.into_iter().map(|(_, spec)| spec).collect::<Vec<_>>();
+    let packages = r.packages.iter().map(|p| (p.clone(), p.clone()));
+    let local = r.local.iter().map(|(name, f)| (name.clone(), format!("{ROOT}/local/{f}")));
+    let (there, mut missing) = split(packages.chain(local).collect());
+
+    // What the image ships and nobody asked to change stays as it is.
+    let mut locked = before.clone();
+    let mut removed = remove.is_empty();
+    if !removed && !missing.is_empty() && names.is_empty() && files.is_empty() {
+        let gone = db.with_dependents(&remove)?;
+        locked.retain(|k, _| !gone.contains(package_name(k)));
+        let gone: Vec<_> = gone.into_iter().collect();
+        removed = match solver.swap(&o, &gone, &specs(missing.clone()), &locked) {
+            // For example when a requested package brings a removed one back.
+            Err(e) if db.installed()? == before => {
+                eprintln!("{e:#}; removing and installing separately");
+                false
+            }
+            r => r?,
+        };
+        if removed {
+            missing.clear();
+        }
+    }
+    if !removed {
+        solver.remove(&o, &remove)?;
+    }
     if !names.is_empty() {
         solver.update(&o, &names)?;
     }
     if !files.is_empty() {
         solver.replace(&o, &files)?;
     }
-
-    // From here on, everything the image ships stays as it is.
-    let locked = db.installed()?;
-    let (mut inactive, mut specs): (Vec<_>, Vec<_>) =
-        r.packages.iter().cloned().partition(|p| db.provides(p));
-    for (name, file) in &r.local {
-        if db.provides(name) {
-            inactive.push(file.clone());
-        } else {
-            specs.push(format!("{ROOT}/local/{file}"));
-        }
+    if !removed || !names.is_empty() || !files.is_empty() {
+        locked = db.installed()?;
     }
-    if !specs.is_empty() {
-        solver.install(&o, &specs, &locked)?;
+    // A package can be removed from the image and requested for the layer.
+    let (inactive, lost) = split(there);
+    missing.extend(lost);
+    if !missing.is_empty() {
+        solver.install(&o, &specs(missing), &locked)?;
     }
+    let inactive =
+        inactive.into_iter().map(|(_, s)| s.rsplit("/local/").next().unwrap_or(&s).into());
     let after = db.installed()?;
     for (k, v) in &locked {
         if after.get(k) != Some(v) {
@@ -94,7 +118,7 @@ pub fn main(work: &Path) -> Result<()> {
         request: r.clone(),
         created: chrono::Utc::now().timestamp(),
         build: fs::read_to_string("/proc/sys/kernel/random/uuid")?.trim().into(),
-        inactive,
+        inactive: inactive.collect(),
         ..Default::default()
     };
     scan_usr(&l, &mut m, db)?;

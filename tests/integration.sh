@@ -37,7 +37,6 @@ fail() {
 }
 # The reason for a failure is in the output, so only show it then.
 rs() {
-    local out
     printf '$ rpm-sysext %s\n' "$*"
     out=$(box rpm-sysext "$@" 2>&1) || { printf '%s\n' "$out"; fail "rpm-sysext $*: $(tail -n 25 <<<"$out")"; }
 }
@@ -99,9 +98,19 @@ no 'test -e /etc/httpd/conf.d/userdir.conf'
 step 'override and rollback'
 rs override remove -y nano
 no 'test -e /usr/bin/nano || rpm -q nano'
+ok 'zsh -c true && rpm -q zsh pcsc-lite tmux'
+[[ $(grep -c '^Complete!' <<<"$out") == 1 ]] || fail "not one transaction: $out"
 rs rollback
 ok 'test -x /usr/bin/nano && rpm -q nano'
 refused rollback 999
+# Removed from the image, but requested for the layer or needed by something that is.
+rs override remove -y nano --install nano
+ok 'test -x /usr/bin/nano && rpm -q nano && zsh -c true'
+rs override remove -y less --install git-core
+ok 'rpm -q nano less git-core && less --version && git --version'
+rs override reset -y --all
+rs uninstall -y nano git-core
+no 'command -v git'
 
 step 'staged'
 rs uninstall -y --staged tmux
