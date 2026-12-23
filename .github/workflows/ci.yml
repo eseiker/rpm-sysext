@@ -1,0 +1,79 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - run: shellcheck -e SC2016,SC2086 tests/integration.sh
+
+  build:
+    strategy:
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-24.04 }
+          - { arch: aarch64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v6
+      - run: rustup toolchain install stable --profile minimal --target ${{ matrix.arch }}-unknown-linux-musl
+      - run: cargo build --locked --release --target ${{ matrix.arch }}-unknown-linux-musl
+      - run: cp target/${{ matrix.arch }}-unknown-linux-musl/release/rpm-sysext rpm-sysext-${{ matrix.arch }}
+      - uses: actions/upload-artifact@v6
+        with:
+          name: rpm-sysext-${{ matrix.arch }}
+          path: rpm-sysext-${{ matrix.arch }}
+
+  integration:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          - quay.io/almalinuxorg/almalinux-bootc:10-kitten # dnf 4
+          - quay.io/fedora/fedora-bootc:44 # dnf 5, no mkfs.erofs
+        arch: [x86_64, aarch64]
+        include:
+          - { arch: x86_64, runner: ubuntu-24.04 }
+          - { arch: aarch64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v7
+        with:
+          name: rpm-sysext-${{ matrix.arch }}
+      - run: chmod +x rpm-sysext-${{ matrix.arch }}
+      - run: sudo modprobe -a erofs overlay || true
+      - run: sudo podman pull --quiet ${{ matrix.image }}
+      - run: sudo --preserve-env=GITHUB_ACTIONS tests/integration.sh ${{ matrix.image }} rpm-sysext-${{ matrix.arch }}
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [check, integration]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: rpm-sysext-*
+          merge-multiple: true
+      - run: sha256sum rpm-sysext-x86_64 rpm-sysext-aarch64 > SHA256SUMS
+      - run: gh release create "$GITHUB_REF_NAME" --generate-notes rpm-sysext-x86_64 rpm-sysext-aarch64 SHA256SUMS
+        env:
+          GH_TOKEN: ${{ github.token }}
