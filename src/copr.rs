@@ -72,8 +72,11 @@ fn candidates(id: &str, like: &str, name: &str, version: &str) -> Vec<String> {
         }
         return vec![format!("fedora-{major}")];
     }
+    // Since 10, `epel` is built against CentOS Stream, ahead of the released minor version.
+    // Before that it was another name for `rhel+epel`.
+    let ahead = id == "centos" || name.to_lowercase().contains("kitten");
     let mut v = match id {
-        "almalinux" if name.to_lowercase().contains("kitten") => el(&[
+        "almalinux" if ahead => el(&[
             "alma-kitten+epel",
             "almalinux-kitten",
             "centos-stream+epel-next",
@@ -83,7 +86,11 @@ fn candidates(id: &str, like: &str, name: &str, version: &str) -> Vec<String> {
         "centos" => el(&["centos-stream+epel-next", "centos-stream"]),
         _ => vec![],
     };
-    v.extend(el(&["epel", "rhel+epel", "rhel"]));
+    v.extend(el(if ahead {
+        &["epel", "rhel+epel", "rhel"]
+    } else {
+        &["rhel+epel", "epel", "rhel"]
+    }));
     v
 }
 
@@ -219,7 +226,14 @@ mod tests {
             candidates("almalinux", "rhel centos fedora", "AlmaLinux Kitten 10 (Lion Cub)", "10");
         assert_eq!(k[0], "alma-kitten+epel-10");
         assert!(k.contains(&"epel-10".to_string()));
-        assert_eq!(candidates("rocky", "rhel centos fedora", "Rocky", "10.1")[0], "epel-10");
+        assert_eq!(
+            candidates("rocky", "rhel centos fedora", "Rocky", "10.1")[..2],
+            ["rhel+epel-10", "epel-10"]
+        );
+        assert_eq!(
+            candidates("centos", "rhel fedora", "CentOS Stream 10 (Coughlan)", "10")[2],
+            "epel-10"
+        );
         assert_eq!(
             candidates("fedora-asahi-remix", "fedora", "Fedora Linux Asahi Remix 44", "44"),
             ["fedora-44"]

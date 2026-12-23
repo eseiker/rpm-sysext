@@ -73,8 +73,9 @@ and `/sys` and `/proc/sys` are read-only.
 
 Works without dnf's `copr` plugin and writes the same repository files. On Enterprise Linux
 the best matching build root is picked from what the project offers (on AlmaLinux Kitten:
-`alma-kitten+epel`, `almalinux-kitten`, `centos-stream`, `epel`, `rhel`); `copr enable PROJECT
-CHROOT` overrides that.
+`alma-kitten+epel`, `almalinux-kitten`, `centos-stream`, `epel`; on stable releases `rhel+epel`
+before `epel`, which follows CentOS Stream since version 10). `copr enable PROJECT CHROOT`
+overrides that.
 
 ## Limits
 
