@@ -107,7 +107,7 @@ ok 'zsh -c true && systemctl is-active pcscd.socket'
 
 step 'the layer for the next image is built ahead'
 # Another image: the same files with one package less in the database.
-ok 'mkdir /var/next && unshare -m sh -c "umount /usr && cp -a /usr /var/next/"'
+ok 'mkdir /var/next && unshare -m sh -c "umount -l /usr && cp -a /usr /var/next/"'
 ok 'rpm --dbpath "/var/next$(realpath "$(rpm -E %_dbpath)")" -e --justdb --nodeps --noscripts --notriggers nano'
 rs install -y words
 old=$(box cat /etc/rpm-sysext/generation)
