@@ -12,11 +12,16 @@ use std::process::Command;
 
 const BOOT_FLAG: &str = "/run/rpm-sysext/stale";
 
+/// This program, even after its file has been replaced by an update.
+pub const SELF: &str = "/proc/self/exe";
+
+/// The copy that the package brings along, in the layer or in the base image.
+const PACKAGED: &str = "/usr/libexec/rpm-sysext";
+
 /// Ask a child in its own mount namespace, since an extension may be merged right now.
 pub fn base_id(next: Option<&NextImage>) -> Result<String> {
-    let exe = std::env::current_exe()?;
     let next = serde_json::to_string(&next)?;
-    Ok(output(Command::new(exe).args(["internal", "base-id", &next]))?.trim().to_string())
+    Ok(output(Command::new(SELF).args(["internal", "base-id", &next]))?.trim().to_string())
 }
 
 pub fn print_base_id(next: &str) -> Result<()> {
@@ -94,6 +99,7 @@ pub fn switch(id: Option<u64>, live: bool) -> Result<()> {
     st.save()?;
     if live {
         merge_now(merged.as_ref(), new.as_ref())?;
+        follow_package();
     }
     let _ = fs::remove_file(BOOT_FLAG);
     Ok(())
@@ -247,6 +253,7 @@ pub fn boot_units() -> Result<()> {
         create_tmpfiles(&m);
         start_units(&m)?;
     }
+    follow_package();
     if is_stale() {
         try_run("systemctl", ["start", "--no-block", "rpm-sysext-rebuild.service"]);
     }
@@ -257,6 +264,26 @@ pub fn is_stale() -> bool {
     Path::new(BOOT_FLAG).exists()
 }
 
+/// Early boot needs this program before any layer is merged, so it runs from /var. When the
+/// packaged copy is newer, have it take over. Failing to do so is not worth failing for.
+pub fn follow_package() {
+    let bin = root("bin/rpm-sysext");
+    let (Ok(new), Ok(old)) = (fs::read(PACKAGED), fs::read(&bin)) else { return };
+    let Ok(text) = output(Command::new(PACKAGED).arg("--version")) else { return };
+    let version = text.trim().rsplit(' ').next().unwrap_or_default();
+    if new == old || !at_least(version, env!("CARGO_PKG_VERSION")) {
+        return;
+    }
+    println!("Updating rpm-sysext itself to the packaged {version}.");
+    try_run(PACKAGED, ["internal", "take-over"]);
+}
+
+/// Older packages stay out: they come back with old generations and base images.
+fn at_least(version: &str, than: &str) -> bool {
+    let parse = |v: &str| v.split('.').map(|n| n.parse().ok()).collect::<Option<Vec<u64>>>();
+    parse(version).is_some_and(|v| Some(v) >= parse(than))
+}
+
 /// Install this binary where early boot can run it, and put it on PATH through a tiny
 /// extension of its own that does not depend on the base image version.
 pub fn self_install() -> Result<()> {
@@ -264,6 +291,14 @@ pub fn self_install() -> Result<()> {
         bail!("/etc is not writable");
     }
     fs::remove_file("/etc/.rpm-sysext-probe")?;
+    take_over()?;
+    refresh()?;
+    println!("Installed. `rpm-sysext` is now on PATH and layers are restored at boot.");
+    Ok(())
+}
+
+/// Everything `self_install` does except merging the extension.
+pub fn take_over() -> Result<()> {
     let bin = root("bin/rpm-sysext");
     fs::create_dir_all(bin.parent().unwrap())?;
     let me = std::env::current_exe()?;
@@ -312,10 +347,7 @@ pub fn self_install() -> Result<()> {
         "rpm-sysext-units.service",
         "rpm-sysext-prepare.path",
     ]))?;
-    run(Command::new("systemctl").args(["start", "rpm-sysext-prepare.path"]))?;
-    refresh()?;
-    println!("Installed. `rpm-sysext` is now on PATH and layers are restored at boot.");
-    Ok(())
+    run(Command::new("systemctl").args(["start", "rpm-sysext-prepare.path"]))
 }
 
 pub fn self_uninstall() -> Result<()> {
@@ -334,4 +366,15 @@ pub fn self_uninstall() -> Result<()> {
     fs::remove_dir_all(ROOT)?;
     println!("Removed.");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::at_least;
+
+    #[test]
+    fn versions() {
+        assert!(at_least("0.10.0", "0.9.1") && at_least("1.0.0", "1.0.0"));
+        assert!(!at_least("0.4.9", "0.5.0") && !at_least("", "0.1.0"));
+    }
 }

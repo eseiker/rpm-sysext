@@ -290,6 +290,7 @@ fn privileged(cmd: Cmd) -> Result<()> {
             ("base-id", Some(next)) => deploy::print_base_id(next),
             ("boot-select", _) => deploy::boot_select(),
             ("boot-units", _) => deploy::boot_units(),
+            ("take-over", _) => deploy::take_over(),
             ("rebuild-if-stale", _) => rebuild_if_stale(),
             _ => bail!("unknown internal command"),
         };
@@ -590,10 +591,8 @@ impl Built {
         fs::create_dir_all(&work)?;
         let mut built = Built { manifest: Manifest::default(), work };
         write_json(&built.work.join("job.json"), job)?;
-        let status = Command::new(std::env::current_exe()?)
-            .args(["internal", "build"])
-            .arg(&built.work)
-            .status()?;
+        let status =
+            Command::new(deploy::SELF).args(["internal", "build"]).arg(&built.work).status()?;
         if !status.success() {
             bail!("the layer was not built; nothing changed");
         }
