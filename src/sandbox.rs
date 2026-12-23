@@ -184,7 +184,13 @@ pub fn setup(work_on_host: &Path, caches: &[&str]) -> Result<Layout> {
     if let (Some(c), Some(t)) = (resolv, resolv_target) {
         if t.starts_with("/run") {
             fs::create_dir_all(t.parent().unwrap())?;
-            fs::write(&t, c)?;
+            fs::write(&t, &c)?;
+        }
+        // It may also be a mount of its own, which the overlay on /etc does not show.
+        let p = Path::new("/etc/resolv.conf");
+        if fs::read(p).ok().as_ref() != Some(&c) {
+            let _ = fs::remove_file(p);
+            fs::write(p, &c)?;
         }
     }
     Ok(l)
