@@ -1,0 +1,76 @@
+# rpm-sysext
+
+rpm-ostree style package layering for bootc hosts, built from parts that are already there:
+`dnf` resolves and installs, `systemd-sysext` merges the result.
+
+    sudo ./rpm-sysext self-install
+    sudo rpm-sysext install pcsc-lite zsh
+    rpm-sysext status
+
+## How it works
+
+A build runs the real `dnf` in a private mount namespace, where `/usr`, `/etc` and `/opt` are
+writable overlays on the booted image and `/var`, `/run` and `/tmp` are scratch. Scriptlets,
+presets, file ownership, capabilities and the rpm database all behave as on a normal system.
+What ends up in the overlay is the layer: an EROFS image that systemd merges over `/usr`.
+
+Scriptlets cannot reach the running system: it has its own pid namespace, `/run` is hidden,
+and `/sys` and `/proc/sys` are read-only.
+
+* **One layer, one transaction.** All requested packages are resolved together, from scratch,
+  for every change. The result depends on the request and the base image, not on history.
+* **The base image is fixed.** Newer versions of base packages are hidden from the solver. A
+  package that would need them is not installed; use `override replace` or update the image.
+* **Layers belong to a base image.** Early in boot, before extensions are merged, the rpm
+  database of the image is hashed. A layer built for another image is not merged. If the
+  image was rolled back, the layer built for it is used again; otherwise the layer is rebuilt,
+  from the package cache if possible, as soon as the system is up.
+* **/etc is a three-way merge.** Files you edited or deleted stay that way. Unmodified files
+  disappear with their package. Users, groups and login shells are added and never removed.
+* **/var is only added to**, never changed or cleaned.
+* **Units** enabled by presets are started when the layer goes live and on every boot.
+
+## Commands
+
+| rpm-ostree | rpm-sysext |
+|---|---|
+| `install`, `uninstall` (`remove`) | same; changes are live at once, `--staged` waits for a reboot |
+| `upgrade` | same, for the layer; `--bootc` runs `bootc upgrade` first, `--check` only looks |
+| `override remove`, `replace`, `reset` | same |
+| `rollback`, `reset`, `cleanup`, `status` | same; `rollback N` picks a generation |
+| `apply-live` | same, after `--staged` |
+| `db list`, `db diff` | same, between generations |
+| `refresh-md` | same (`makecache`) |
+| | `copr enable`, `disable`, `remove`, `list`; also `install --copr OWNER/PROJECT PKG` |
+| `search` | same, plus `info`, `list`, `provides`, `repoquery`, `repolist` from dnf |
+
+`install` takes what dnf takes: names, globs, `@groups`, file paths, `.rpm` files and URLs.
+`--enablerepo`, `--disablerepo` and `--setopt` are remembered for later rebuilds.
+
+## COPR
+
+    sudo rpm-sysext install --copr OWNER/PROJECT PACKAGE
+
+Works without dnf's `copr` plugin and writes the same repository files. On Enterprise Linux
+the best matching build root is picked from what the project offers (on AlmaLinux Kitten:
+`alma-kitten+epel`, `almalinux-kitten`, `centos-stream`, `epel`, `rhel`); `copr enable PROJECT
+CHROOT` overrides that.
+
+## Limits
+
+* After an image update the first boot runs without the layer until the rebuild is done.
+* Kernels, initramfs content and SELinux policy modules are out of scope. Policy modules that
+  packages bring along are not loaded.
+* Packages that change existing files in `/etc` (other than users, groups and shells) do not
+  get to do so; there is a note when that happens.
+* Not together with `bootc usr-overlay`: the kernel stacks at most two overlayfs levels, and
+  a composefs root already uses one.
+
+## Requirements
+
+dnf 4 or dnf 5, systemd 257 or later, `mkfs.erofs`, util-linux, and `/var` on a file system
+that supports overlayfs upper layers (ext4, btrfs, xfs with ftype=1).
+
+## Building
+
+    cargo build --release --target aarch64-unknown-linux-musl

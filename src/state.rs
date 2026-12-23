@@ -1,0 +1,166 @@
+//! On-disk state: the requested package set and the generations built from it.
+use anyhow::{Context, Result};
+use nix::fcntl::{Flock, FlockArg};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+pub const ROOT: &str = "/var/lib/rpm-sysext";
+pub const EXTENSIONS: &str = "/var/lib/extensions";
+/// Name of the merged extension; systemd derives it from the link name.
+pub const EXT: &str = "rpm-sysext";
+
+pub fn root(p: &str) -> PathBuf {
+    Path::new(ROOT).join(p)
+}
+
+/// What the user asked for. This is the only input of a build besides the base image.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Request {
+    pub packages: Vec<String>,
+    /// Package name -> file name below `local/`.
+    pub local: BTreeMap<String, String>,
+    pub override_remove: Vec<String>,
+    pub override_replace: Vec<String>,
+    /// Extra dnf options that later rebuilds need too (`--enablerepo`, `--setopt`, ...).
+    pub dnf_options: Vec<String>,
+}
+
+impl Request {
+    pub fn is_empty(&self) -> bool {
+        self.packages.is_empty()
+            && self.local.is_empty()
+            && self.override_remove.is_empty()
+            && self.override_replace.is_empty()
+    }
+    pub fn load() -> Result<Self> {
+        read_json(&root("request.json")).map(Option::unwrap_or_default)
+    }
+    pub fn save(&self) -> Result<()> {
+        write_json(&root("request.json"), self)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PkgDiff {
+    /// name.arch -> evr
+    pub added: BTreeMap<String, String>,
+    pub removed: BTreeMap<String, String>,
+    /// name.arch -> (base evr, layer evr)
+    pub changed: BTreeMap<String, (String, String)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum EtcEntry {
+    Dir,
+    File { sha256: String },
+    Link { target: String },
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Manifest {
+    pub id: u64,
+    pub created: i64,
+    /// Also written into the layer itself, to recognise which one is merged.
+    pub build: String,
+    pub base_id: String,
+    pub base_name: String,
+    pub request: Request,
+    pub packages: PkgDiff,
+    /// Requests the base image already satisfies.
+    pub inactive: Vec<String>,
+    /// Paths relative to /etc that the layer created.
+    pub etc: BTreeMap<String, EtcEntry>,
+    /// Unit name -> owning package (nevra), for units shipped by the layer.
+    pub units: BTreeMap<String, String>,
+    pub tmpfiles: Vec<String>,
+    /// Files that running daemons have to be told about -> owning package.
+    pub udev_rules: BTreeMap<String, String>,
+    pub polkit: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct State {
+    pub current: Option<u64>,
+    pub next_id: u64,
+}
+
+impl State {
+    pub fn load() -> Result<Self> {
+        read_json(&root("state.json")).map(Option::unwrap_or_default)
+    }
+    pub fn save(&self) -> Result<()> {
+        write_json(&root("state.json"), self)
+    }
+    pub fn current_manifest(&self) -> Result<Option<Manifest>> {
+        self.current.map(load_generation).transpose()
+    }
+}
+
+pub fn gen_dir(id: u64) -> PathBuf {
+    root("generations").join(id.to_string())
+}
+
+pub fn load_generation(id: u64) -> Result<Manifest> {
+    read_json(&gen_dir(id).join("manifest.json"))?
+        .with_context(|| format!("generation {id} does not exist"))
+}
+
+/// All complete generations, newest first.
+pub fn generations() -> Result<Vec<Manifest>> {
+    let mut out = Vec::new();
+    let dir = root("generations");
+    if dir.is_dir() {
+        for e in fs::read_dir(dir)? {
+            if let Some(m) = read_json::<Manifest>(&e?.path().join("manifest.json"))? {
+                out.push(m);
+            }
+        }
+    }
+    out.sort_by_key(|m| std::cmp::Reverse(m.id));
+    Ok(out)
+}
+
+/// The generation merged right now, which differs from the current one after `--staged`.
+pub fn merged_generation() -> Result<Option<Manifest>> {
+    let rel = format!("/usr/lib/extension-release.d/extension-release.{EXT}");
+    let Ok(text) = fs::read_to_string(rel) else { return Ok(None) };
+    let build = text.lines().find_map(|l| l.strip_prefix("RPM_SYSEXT_BUILD="));
+    Ok(generations()?.into_iter().find(|m| Some(m.build.as_str()) == build))
+}
+
+pub fn read_json<T: DeserializeOwned>(p: &Path) -> Result<Option<T>> {
+    match fs::read(p) {
+        Ok(b) => Ok(Some(
+            serde_json::from_slice(&b).with_context(|| format!("parsing {}", p.display()))?,
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("reading {}", p.display())),
+    }
+}
+
+/// Atomic replace, so a crash never leaves a half-written state file.
+pub fn write_json<T: Serialize>(p: &Path, v: &T) -> Result<()> {
+    let tmp = p.with_extension("json.tmp");
+    let f = fs::File::create(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
+    serde_json::to_writer_pretty(&f, v)?;
+    f.sync_all()?;
+    fs::rename(&tmp, p).with_context(|| format!("replacing {}", p.display()))
+}
+
+pub fn lock() -> Result<Flock<fs::File>> {
+    fs::create_dir_all(ROOT)?;
+    let f = fs::File::create(root("lock"))?;
+    let f = match Flock::lock(f, FlockArg::LockExclusiveNonblock) {
+        Ok(l) => return Ok(l),
+        Err((f, _)) => f,
+    };
+    eprintln!("Waiting for another rpm-sysext transaction to finish...");
+    Flock::lock(f, FlockArg::LockExclusive).map_err(|(_, e)| e).context("locking")
+}

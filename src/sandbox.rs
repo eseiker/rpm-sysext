@@ -1,0 +1,235 @@
+//! The build sandbox: a private mount namespace where /usr, /etc and /opt are writable
+//! overlays on top of the *base* image and /var, /run, /tmp are scratch.
+use anyhow::{bail, Context, Result};
+use nix::mount::{mount, umount2, MntFlags, MsFlags};
+use nix::sched::{unshare, CloneFlags};
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+
+const NONE: Option<&str> = None;
+
+pub fn enter_private_mounts() -> Result<()> {
+    unshare(CloneFlags::CLONE_NEWNS | CloneFlags::CLONE_NEWIPC)
+        .context("unshare (are you root?)")?;
+    mount(NONE, "/", NONE, MsFlags::MS_REC | MsFlags::MS_PRIVATE, NONE)
+        .context("making / private")?;
+    Ok(())
+}
+
+/// (fstype, source) of the topmost mount exactly at `target`.
+fn top_mount(target: &str) -> Result<Option<(String, String)>> {
+    let mi = fs::read_to_string("/proc/self/mountinfo")?;
+    Ok(mi
+        .lines()
+        .rfind(|l| l.split(' ').nth(4) == Some(target))
+        .and_then(|l| l.split_once(" - "))
+        .and_then(|(_, r)| {
+            let mut f = r.split(' ');
+            Some((f.next()?.to_string(), f.next()?.to_string()))
+        }))
+}
+
+/// Peel merged extensions off so that we see the image as it was booted.
+pub fn reveal_base() -> Result<()> {
+    for t in ["/usr", "/opt"] {
+        while let Some((fstype, source)) = top_mount(t)? {
+            if fstype != "overlay" || source != "sysext" {
+                break;
+            }
+            umount2(t, MntFlags::MNT_DETACH).with_context(|| format!("revealing base {t}"))?;
+        }
+    }
+    Ok(())
+}
+
+pub fn assert_usr_locked() -> Result<()> {
+    let probe = Path::new("/usr/.rpm-sysext-probe");
+    if fs::File::create(probe).is_ok() {
+        let _ = fs::remove_file(probe);
+        bail!(
+            "/usr is writable: a transient overlay (bootc usr-overlay) is active, or this is not \
+             an image-based system. Reboot to drop the overlay and try again."
+        );
+    }
+    Ok(())
+}
+
+/// Path of the rpm database inside the booted image.
+fn rpmdb() -> Result<PathBuf> {
+    for d in ["/usr/lib/sysimage/rpm", "/usr/share/rpm"] {
+        let p = Path::new(d).join("rpmdb.sqlite");
+        if p.exists() {
+            return Ok(p);
+        }
+    }
+    bail!("no rpm database found in /usr")
+}
+
+/// Identity of the base image. Layers are only valid for the package set they were built on.
+/// Must be called with no extension merged on /usr.
+pub fn base_id() -> Result<String> {
+    Ok(crate::util::sha256(&rpmdb()?)?[..16].to_string())
+}
+
+const LABEL: &str = "security.selinux";
+
+/// Confined scriptlet domains should see the labels they expect on scratch directories.
+fn copy_label(src: &Path, dst: &Path) {
+    if let Ok(Some(l)) = xattr::get(src, LABEL) {
+        let _ = xattr::set(dst, LABEL, &l);
+    }
+}
+
+fn overlay(target: &str, upper: &Path, work: &Path) -> Result<()> {
+    fs::create_dir_all(upper)?;
+    fs::create_dir_all(work)?;
+    fs::set_permissions(upper, fs::metadata(target)?.permissions())?;
+    copy_label(Path::new(target), upper);
+    // Keep the upper layer self-contained: it is read back without its lower layer's help.
+    let opts = format!(
+        "redirect_dir=off,metacopy=off,index=off,lowerdir={target},upperdir={},workdir={}",
+        upper.display(),
+        work.display()
+    );
+    mount(Some("rpm-sysext"), target, Some("overlay"), MsFlags::empty(), Some(opts.as_str()))
+        .with_context(|| format!("mounting a writable overlay on {target}"))
+}
+
+fn bind(src: &Path, dst: &Path) -> Result<()> {
+    mount(Some(src), dst, NONE, MsFlags::MS_BIND | MsFlags::MS_REC, NONE)
+        .with_context(|| format!("binding {} to {}", src.display(), dst.display()))
+}
+
+fn read_only(target: &str) -> Result<()> {
+    let f = MsFlags::MS_BIND | MsFlags::MS_REMOUNT | MsFlags::MS_RDONLY;
+    let keep = MsFlags::MS_NOSUID | MsFlags::MS_NOEXEC | MsFlags::MS_NODEV;
+    mount(NONE, target, NONE, f | keep, NONE).with_context(|| format!("making {target} read-only"))
+}
+
+fn tmpfs(target: &str, mode: &str) -> Result<()> {
+    let label = xattr::get(target, LABEL).ok().flatten();
+    mount(Some("tmpfs"), target, Some("tmpfs"), MsFlags::empty(), Some(mode))
+        .with_context(|| format!("mounting tmpfs on {target}"))?;
+    if let Some(l) = label {
+        let _ = xattr::set(target, LABEL, &l);
+    }
+    Ok(())
+}
+
+pub struct Layout {
+    pub work: PathBuf,
+    /// Becomes the extension image: contains `usr` and possibly `opt`.
+    pub image: PathBuf,
+    pub etc_upper: PathBuf,
+    /// The host's /etc as it is outside the sandbox.
+    pub etc_host: PathBuf,
+    pub var: PathBuf,
+}
+
+impl Layout {
+    pub fn new(work: &Path) -> Self {
+        Layout {
+            work: work.into(),
+            image: work.join("image"),
+            etc_upper: work.join("etc.upper"),
+            etc_host: work.join("etc.host"),
+            var: work.join("var"),
+        }
+    }
+}
+
+/// Mount everything. After this returns, host /var is only reachable through the paths in
+/// `Layout`, which keep working because they were opened below a bind of the work directory.
+pub fn setup(work_on_host: &Path) -> Result<Layout> {
+    let l = Layout::new(work_on_host);
+    for d in [&l.image, &l.etc_host, &l.var] {
+        fs::create_dir_all(d)?;
+    }
+    fs::set_permissions(&l.image, fs::Permissions::from_mode(0o755))?;
+
+    // Read before /run disappears: resolv.conf is often a link into it.
+    let resolv = fs::read("/etc/resolv.conf").ok();
+    let resolv_target = fs::canonicalize("/etc/resolv.conf").ok();
+
+    bind(Path::new("/etc"), &l.etc_host)?;
+    overlay("/usr", &l.image.join("usr"), &l.work.join("usr.work"))?;
+    overlay("/etc", &l.etc_upper, &l.work.join("etc.work"))?;
+    let opt = Path::new("/opt");
+    if opt.symlink_metadata().map(|m| m.is_dir()).unwrap_or(false) {
+        overlay("/opt", &l.image.join("opt"), &l.work.join("opt.work"))?;
+    }
+
+    populate_var(&l.var)?;
+    // Persistent dnf caches and saved local packages stay visible inside.
+    for (host, inside) in [
+        ("cache/dnf", "cache/dnf"),
+        ("cache/libdnf5", "cache/libdnf5"),
+        ("local", "lib/rpm-sysext/local"),
+    ] {
+        let (src, dst) = (crate::state::root(host), l.var.join(inside));
+        fs::create_dir_all(&src)?;
+        fs::create_dir_all(&dst)?;
+        bind(&src, &dst)?;
+    }
+    // Keep the whole work tree reachable at the same path once /var is replaced.
+    let hold = l.var.join(work_on_host.strip_prefix("/var")?);
+    fs::create_dir_all(&hold)?;
+    bind(work_on_host, &hold)?;
+    bind(&l.var, Path::new("/var"))?;
+
+    // The kernel is shared. Without this a scriptlet could load SELinux policy, trigger
+    // device events or change other settings of the running system, even in a dry run.
+    // libselinux takes a read-only selinuxfs as "disabled", which is what we want: labels
+    // are set at the end, from the host's policy.
+    for p in ["/sys/fs/selinux", "/sys"] {
+        if top_mount(p)?.is_some() {
+            read_only(p)?;
+        }
+    }
+
+    tmpfs("/run", "mode=0755")?;
+    tmpfs("/tmp", "mode=1777")?;
+    if Path::new("/boot").is_dir() {
+        tmpfs("/boot", "mode=0700")?;
+    }
+    fs::create_dir_all("/run/lock")?;
+    if let (Some(c), Some(t)) = (resolv, resolv_target) {
+        if t.starts_with("/run") {
+            fs::create_dir_all(t.parent().unwrap())?;
+            fs::write(&t, c)?;
+        }
+    }
+    Ok(l)
+}
+
+/// An empty /var with the host's top-level shape, like in a container build.
+fn populate_var(var: &Path) -> Result<()> {
+    fs::set_permissions(var, fs::Permissions::from_mode(0o755))?;
+    copy_label(Path::new("/var"), var);
+    for e in fs::read_dir("/var")? {
+        let e = e?;
+        let (m, dst) = (e.path().symlink_metadata()?, var.join(e.file_name()));
+        if m.is_dir() || m.file_type().is_symlink() {
+            crate::util::copy_node(&e.path(), &dst)?;
+            if m.is_dir() {
+                copy_label(&e.path(), &dst);
+            }
+        }
+    }
+    for d in ["cache", "lib", "log", "tmp", "roothome", "opt", "home"] {
+        fs::create_dir_all(var.join(d))?;
+    }
+    fs::set_permissions(var.join("tmp"), fs::Permissions::from_mode(0o1777))?;
+    // `alternatives` keeps its database here and needs to see existing entries.
+    let alt = Path::new("/var/lib/alternatives");
+    if alt.is_dir() {
+        let dst = var.join("lib/alternatives");
+        fs::create_dir_all(&dst)?;
+        for e in fs::read_dir(alt)? {
+            let e = e?;
+            crate::util::copy_node(&e.path(), &dst.join(e.file_name()))?;
+        }
+    }
+    Ok(())
+}
