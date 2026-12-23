@@ -239,15 +239,16 @@ pub fn boot_select() -> Result<()> {
 }
 
 pub fn boot_units() -> Result<()> {
-    if Path::new(BOOT_FLAG).exists() {
-        try_run("systemctl", ["start", "--no-block", "rpm-sysext-rebuild.service"]);
-    } else if let Some(m) = State::load()?.current_manifest()? {
+    if let Some(m) = merged_generation()? {
         if !m.udev_rules.is_empty() {
             try_run("udevadm", ["control", "--reload"]);
             try_run("udevadm", ["trigger"]);
         }
         create_tmpfiles(&m);
         start_units(&m)?;
+    }
+    if is_stale() {
+        try_run("systemctl", ["start", "--no-block", "rpm-sysext-rebuild.service"]);
     }
     Ok(())
 }
