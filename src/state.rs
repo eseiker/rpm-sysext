@@ -1,4 +1,5 @@
 //! On-disk state: the requested package set and the generations built from it.
+use crate::next::NextImage;
 use anyhow::{Context, Result};
 use nix::fcntl::{Flock, FlockArg};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -90,7 +91,19 @@ pub struct Manifest {
 pub struct State {
     pub current: Option<u64>,
     pub next_id: u64,
+    /// The layer built ahead for an image that has not booted yet.
+    pub prepared: Option<Prepared>,
 }
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Prepared {
+    pub image: NextImage,
+    pub id: u64,
+}
+
+/// Records in /etc itself which generation it matches. Every bootc deployment has its own
+/// /etc, so after an image rollback this differs from what `State` in the shared /var says.
+const ETC_MARK: &str = "/etc/rpm-sysext/generation";
 
 impl State {
     pub fn load() -> Result<Self> {
@@ -102,6 +115,24 @@ impl State {
     pub fn current_manifest(&self) -> Result<Option<Manifest>> {
         self.current.map(load_generation).transpose()
     }
+    /// The generation whose files are in /etc.
+    pub fn etc_manifest(&self) -> Result<Option<Manifest>> {
+        let Ok(build) = fs::read_to_string(ETC_MARK) else { return self.current_manifest() };
+        Ok(generations()?.into_iter().find(|m| m.build == build.trim()))
+    }
+}
+
+pub fn mark_etc(m: Option<&Manifest>) -> Result<()> {
+    let p = Path::new(ETC_MARK);
+    let dir = p.parent().unwrap();
+    if let Some(m) = m {
+        fs::create_dir_all(dir)?;
+        fs::write(p, format!("{}\n", m.build))?;
+        crate::util::restorecon(&[dir.to_string_lossy().into(), ETC_MARK.into()]);
+    } else if dir.exists() {
+        fs::remove_dir_all(dir)?;
+    }
+    Ok(())
 }
 
 pub fn gen_dir(id: u64) -> PathBuf {

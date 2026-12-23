@@ -24,8 +24,11 @@ and `/sys` and `/proc/sys` are read-only.
   package that would need them is not installed; use `override replace` or update the image.
 * **Layers belong to a base image.** Early in boot, before extensions are merged, the rpm
   database of the image is hashed. A layer built for another image is not merged. If the
-  image was rolled back, the layer built for it is used again; otherwise the layer is rebuilt,
-  from the package cache if possible, as soon as the system is up.
+  image was rolled back, the latest layer built for it is used again, and brought up to date
+  in the background if you changed packages in between.
+* **Image updates bring their layer along.** When bootc has staged a new image, however that
+  was started, a layer for it is built in the background, on top of the staged files. It is
+  there from the first boot. `status` shows it as "for the next image".
 * **/etc is a three-way merge.** Files you edited or deleted stay that way. Unmodified files
   disappear with their package. Users, groups and login shells are added and never removed.
 * **/var is only added to**, never changed or cleaned.
@@ -36,12 +39,13 @@ and `/sys` and `/proc/sys` are read-only.
 | rpm-ostree | rpm-sysext |
 |---|---|
 | `install`, `uninstall` (`remove`) | same; changes are live at once, `--staged` waits for a reboot |
-| `upgrade` | same, for the layer; `--bootc` runs `bootc upgrade` first, `--check` only looks |
+| `upgrade` | same, for the layer; `--check` only looks. `--bootc` runs `bootc upgrade` first and builds the layer for the new image |
 | `override remove`, `replace`, `reset` | same |
 | `rollback`, `reset`, `cleanup`, `status` | same; `rollback N` picks a generation |
 | `apply-live` | same, after `--staged` |
 | `db list`, `db diff` | same, between generations |
 | `refresh-md` | same (`makecache`) |
+| | `prepare` builds the layer for the staged image by hand |
 | | `copr enable`, `disable`, `remove`, `list`; also `install --copr OWNER/PROJECT PKG` |
 | `search` | same, plus `info`, `list`, `provides`, `repoquery`, `repolist` from dnf |
 
@@ -59,7 +63,9 @@ CHROOT` overrides that.
 
 ## Limits
 
-* After an image update the first boot runs without the layer until the rebuild is done.
+* If the system reboots into a new image before its layer is ready (`bootc upgrade --apply`,
+  or the build failed), that boot starts without a layer, which is then built right away. Look
+  for "for the next image" in `rpm-sysext status` before rebooting, or use `upgrade --bootc`.
 * Kernels, initramfs content and SELinux policy modules are out of scope. Policy modules that
   packages bring along are not loaded.
 * Packages that change existing files in `/etc` (other than users, groups and shells) do not

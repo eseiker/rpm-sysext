@@ -1,5 +1,6 @@
 //! Builds a generation. Runs in a child process because it rearranges its own mounts.
 use crate::db::{self, Database, Pkgs};
+use crate::next::NextImage;
 use crate::sandbox::{self, Layout};
 use crate::solver::{self, Options, Solver};
 use crate::state::*;
@@ -20,6 +21,8 @@ pub struct Job {
     pub previous: Option<Manifest>,
     pub refresh: bool,
     pub cache_only: bool,
+    /// Build for this image instead of the running one.
+    pub next: Option<NextImage>,
 }
 
 /// Files whose lines are merged by key instead of being replaced.
@@ -30,9 +33,11 @@ pub fn main(work: &Path) -> Result<()> {
     sandbox::enter_private_mounts()?;
     sandbox::reveal_base()?;
     sandbox::assert_usr_locked()?;
-    let base_id = sandbox::base_id()?;
+    let next = job.next.as_ref().map(|n| n.mount(work)).transpose()?;
     let (db, solver) = (db::host()?, solver::host()?);
-    let l = sandbox::setup(work, solver.caches())?;
+    let l = sandbox::setup(work, solver.caches(), next.as_deref())?;
+    // Nothing has touched the database yet, so this is the one in the image.
+    let base_id = sandbox::base_id()?;
 
     if let Some(prev) = &job.previous {
         forget_previous_etc(prev, solver)?;
@@ -329,8 +334,8 @@ fn write_image(l: &Layout, work: &Path, build: &str) -> Result<()> {
             let _ = xattr::remove(e.path(), format!("trusted.overlay.{x}"));
         }
     }
-    // The host's contexts: types from modules in the layer are unknown to the running kernel.
-    let fc = l.etc_host.join("selinux/targeted/contexts/files/file_contexts");
+    // Not the ones in the sandbox: types from modules in the layer are unknown to the kernel.
+    let fc = &l.file_contexts;
     if fc.exists() && Path::new("/sys/fs/selinux/enforce").exists() {
         // overlayfs hard-links all whiteouts to one inode, which setfiles cannot label.
         let whiteouts: Vec<_> = WalkDir::new(&l.image)
@@ -342,7 +347,7 @@ fn write_image(l: &Layout, work: &Path, build: &str) -> Result<()> {
         for w in &whiteouts {
             fs::remove_file(w)?;
         }
-        run(Command::new("setfiles").arg("-F").arg("-r").arg(&l.image).arg(&fc).arg(&l.image))?;
+        run(Command::new("setfiles").arg("-F").arg("-r").arg(&l.image).arg(fc).arg(&l.image))?;
         for w in &whiteouts {
             use nix::sys::stat::{mknod, Mode, SFlag};
             mknod(w, SFlag::S_IFCHR, Mode::empty(), 0)

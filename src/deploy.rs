@@ -1,4 +1,5 @@
 //! Making a generation current: /etc transition, merging, and nudging running services.
+use crate::next::NextImage;
 use crate::state::*;
 use crate::util::*;
 use crate::{etc, sandbox};
@@ -12,14 +13,22 @@ use std::process::Command;
 const BOOT_FLAG: &str = "/run/rpm-sysext/stale";
 
 /// Ask a child in its own mount namespace, since an extension may be merged right now.
-pub fn base_id() -> Result<String> {
+pub fn base_id(next: Option<&NextImage>) -> Result<String> {
     let exe = std::env::current_exe()?;
-    Ok(output(Command::new(exe).args(["internal", "base-id"]))?.trim().to_string())
+    let next = serde_json::to_string(&next)?;
+    Ok(output(Command::new(exe).args(["internal", "base-id", &next]))?.trim().to_string())
 }
 
-pub fn print_base_id() -> Result<()> {
+pub fn print_base_id(next: &str) -> Result<()> {
     sandbox::enter_private_mounts()?;
-    sandbox::reveal_base()?;
+    match serde_json::from_str::<Option<NextImage>>(next)? {
+        None => sandbox::reveal_base()?,
+        Some(n) => {
+            let work = root("work");
+            fs::create_dir_all(&work)?;
+            sandbox::use_usr_of(&n.mount(&work)?)?;
+        }
+    }
     println!("{}", sandbox::base_id()?);
     Ok(())
 }
@@ -52,8 +61,8 @@ fn point_to(id: Option<u64>) -> Result<()> {
 /// Switch to generation `id` (or to none). With `live`, also merge it now.
 pub fn switch(id: Option<u64>, live: bool) -> Result<()> {
     let mut st = State::load()?;
-    // /etc follows the current generation even while an older one is still merged.
-    let old = st.current_manifest()?;
+    // Not necessarily the merged one, see `--staged` and image rollbacks.
+    let old = st.etc_manifest()?;
     let merged = merged_generation()?;
     let new = id.map(load_generation).transpose()?;
 
@@ -76,8 +85,12 @@ pub fn switch(id: Option<u64>, live: bool) -> Result<()> {
         created.extend(etc::populate_var(m.id)?);
     }
     restorecon(&created);
+    mark_etc(new.as_ref())?;
     point_to(id)?;
     st.current = id;
+    if st.prepared.as_ref().map(|p| p.id) == id {
+        st.prepared = None;
+    }
     st.save()?;
     if live {
         merge_now(merged.as_ref(), new.as_ref())?;
@@ -118,12 +131,7 @@ fn merge_now(old: Option<&Manifest>, new: Option<&Manifest>) -> Result<()> {
         ],
     );
     let Some(new) = new else { return Ok(()) };
-    if !new.tmpfiles.is_empty() {
-        try_run(
-            "systemd-tmpfiles",
-            std::iter::once("--create").chain(new.tmpfiles.iter().map(|s| s.as_str())),
-        );
-    }
+    create_tmpfiles(new);
     // Same package, same binary: leave it running.
     let updated: Vec<&str> = new
         .units
@@ -136,6 +144,13 @@ fn merge_now(old: Option<&Manifest>, new: Option<&Manifest>) -> Result<()> {
         try_run("systemctl", std::iter::once("try-restart").chain(updated));
     }
     start_units(new)
+}
+
+fn create_tmpfiles(m: &Manifest) {
+    if !m.tmpfiles.is_empty() {
+        let files = m.tmpfiles.iter().map(|s| s.as_str());
+        try_run("systemd-tmpfiles", std::iter::once("--create").chain(files));
+    }
 }
 
 /// systemd computed its boot transaction before the layer was merged, so units that are
@@ -189,19 +204,36 @@ fn start_units(m: &Manifest) -> Result<()> {
 pub fn boot_select() -> Result<()> {
     let st = State::load()?;
     let base = sandbox::base_id()?;
-    let gens = generations()?;
-    let current = gens.iter().find(|m| Some(m.id) == st.current);
     let request = Request::load()?;
-    let pick = match current {
-        Some(m) if m.base_id == base => Some(m.id),
-        _ if request.is_empty() => None,
-        _ => gens.iter().find(|m| m.base_id == base && m.request == request).map(|m| m.id),
-    };
-    point_to(pick)?;
-    fs::create_dir_all("/run/rpm-sysext")?;
-    if pick != st.current || (pick.is_none() && !request.is_empty()) {
+    let mut gens = generations()?;
+    gens.retain(|m| m.base_id == base);
+    let current = gens.iter().find(|m| Some(m.id) == st.current);
+    let exact = current.or_else(|| gens.iter().find(|m| m.request == request));
+    // The request may have changed since this image last ran. Until the layer is rebuilt, the
+    // latest one that fits the image beats having none.
+    let pick = if request.is_empty() { current } else { exact.or(gens.first()) };
+    let id = pick.map(|m| m.id);
+
+    if exact.is_none() && !request.is_empty() {
+        fs::create_dir_all("/run/rpm-sysext")?;
         fs::write(BOOT_FLAG, "")?;
-        println!("no layer for base image {base} is current; it will be rebuilt or switched");
+        println!("no layer with the requested packages for base image {base}; building one later");
+    }
+    if pick.is_none() && !request.is_empty() {
+        // Leave /etc alone, the rebuild takes it from here.
+        return point_to(None);
+    }
+    if id != st.current {
+        println!(
+            "using generation {} for base image {base}",
+            id.map_or("-".into(), |i| i.to_string())
+        );
+    }
+    // Nothing is running yet, so /etc can follow before anything reads it.
+    if let Err(e) = switch(id, false) {
+        // Better a layer with incomplete configuration than none.
+        eprintln!("updating /etc failed: {e:#}");
+        point_to(id)?;
     }
     Ok(())
 }
@@ -214,6 +246,7 @@ pub fn boot_units() -> Result<()> {
             try_run("udevadm", ["control", "--reload"]);
             try_run("udevadm", ["trigger"]);
         }
+        create_tmpfiles(&m);
         start_units(&m)?;
     }
     Ok(())
@@ -261,6 +294,8 @@ pub fn self_install() -> Result<()> {
         ("rpm-sysext-select.service", include_str!("../units/rpm-sysext-select.service")),
         ("rpm-sysext-units.service", include_str!("../units/rpm-sysext-units.service")),
         ("rpm-sysext-rebuild.service", include_str!("../units/rpm-sysext-rebuild.service")),
+        ("rpm-sysext-prepare.service", include_str!("../units/rpm-sysext-prepare.service")),
+        ("rpm-sysext-prepare.path", include_str!("../units/rpm-sysext-prepare.path")),
     ] {
         let p = format!("/etc/systemd/system/{name}");
         fs::write(&p, text)?;
@@ -274,7 +309,9 @@ pub fn self_install() -> Result<()> {
         "systemd-sysext.service",
         "rpm-sysext-select.service",
         "rpm-sysext-units.service",
+        "rpm-sysext-prepare.path",
     ]))?;
+    run(Command::new("systemctl").args(["start", "rpm-sysext-prepare.path"]))?;
     refresh()?;
     println!("Installed. `rpm-sysext` is now on PATH and layers are restored at boot.");
     Ok(())
@@ -283,9 +320,12 @@ pub fn self_install() -> Result<()> {
 pub fn self_uninstall() -> Result<()> {
     switch(None, true)?;
     Request::default().save()?;
-    try_run("systemctl", ["disable", "rpm-sysext-select.service", "rpm-sysext-units.service"]);
-    for n in ["select", "units", "rebuild"] {
-        let _ = fs::remove_file(format!("/etc/systemd/system/rpm-sysext-{n}.service"));
+    const ENABLED: [&str; 3] =
+        ["rpm-sysext-select.service", "rpm-sysext-units.service", "rpm-sysext-prepare.path"];
+    try_run("systemctl", ["disable"].iter().chain(&ENABLED));
+    try_run("systemctl", ["stop", "rpm-sysext-prepare.path"]);
+    for n in ENABLED.iter().chain(&["rpm-sysext-rebuild.service", "rpm-sysext-prepare.service"]) {
+        let _ = fs::remove_file(format!("/etc/systemd/system/{n}"));
     }
     let _ = fs::remove_dir_all(Path::new(EXTENSIONS).join("rpm-sysext-cli"));
     refresh()?;

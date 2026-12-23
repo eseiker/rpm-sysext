@@ -43,6 +43,11 @@ pub fn reveal_base() -> Result<()> {
     Ok(())
 }
 
+/// Look at another image through the usual paths, without a writable overlay.
+pub fn use_usr_of(root: &Path) -> Result<()> {
+    bind(&root.join("usr"), Path::new("/usr"))
+}
+
 pub fn assert_usr_locked() -> Result<()> {
     let probe = Path::new("/usr/.rpm-sysext-probe");
     if fs::File::create(probe).is_ok() {
@@ -70,14 +75,15 @@ fn copy_label(src: &Path, dst: &Path) {
     }
 }
 
-fn overlay(target: &str, upper: &Path, work: &Path) -> Result<()> {
+fn overlay(target: &str, lower: &Path, upper: &Path, work: &Path) -> Result<()> {
     fs::create_dir_all(upper)?;
     fs::create_dir_all(work)?;
-    fs::set_permissions(upper, fs::metadata(target)?.permissions())?;
-    copy_label(Path::new(target), upper);
+    fs::set_permissions(upper, fs::metadata(lower)?.permissions())?;
+    copy_label(lower, upper);
     // Keep the upper layer self-contained: it is read back without its lower layer's help.
     let opts = format!(
-        "redirect_dir=off,metacopy=off,index=off,lowerdir={target},upperdir={},workdir={}",
+        "redirect_dir=off,metacopy=off,index=off,lowerdir={},upperdir={},workdir={}",
+        lower.display(),
         upper.display(),
         work.display()
     );
@@ -106,6 +112,8 @@ fn tmpfs(target: &str, mode: &str) -> Result<()> {
     Ok(())
 }
 
+const FILE_CONTEXTS: &str = "selinux/targeted/contexts/files/file_contexts";
+
 pub struct Layout {
     pub work: PathBuf,
     /// Becomes the extension image: contains `usr` and possibly `opt`.
@@ -114,6 +122,8 @@ pub struct Layout {
     /// The host's /etc as it is outside the sandbox.
     pub etc_host: PathBuf,
     pub var: PathBuf,
+    /// SELinux labels of the image the layer is for.
+    pub file_contexts: PathBuf,
 }
 
 impl Layout {
@@ -124,14 +134,28 @@ impl Layout {
             etc_upper: work.join("etc.upper"),
             etc_host: work.join("etc.host"),
             var: work.join("var"),
+            file_contexts: work.join("etc.host").join(FILE_CONTEXTS),
         }
     }
 }
 
 /// Mount everything. After this returns, host /var is only reachable through the paths in
 /// `Layout`, which keep working because they were opened below a bind of the work directory.
-pub fn setup(work_on_host: &Path, caches: &[&str]) -> Result<Layout> {
-    let l = Layout::new(work_on_host);
+///
+/// With `next`, the root directory of another image, /usr and /opt come from there. /etc is
+/// still the current one: bootc carries it over to the new image on shutdown.
+pub fn setup(work_on_host: &Path, caches: &[&str], next: Option<&Path>) -> Result<Layout> {
+    let mut l = Layout::new(work_on_host);
+    let base = next.unwrap_or(Path::new("/"));
+    if next.is_some() {
+        for etc in ["etc", "usr/etc"] {
+            let p = base.join(etc).join(FILE_CONTEXTS);
+            if p.exists() {
+                l.file_contexts = p;
+                break;
+            }
+        }
+    }
     for d in [&l.image, &l.etc_host, &l.var] {
         fs::create_dir_all(d)?;
     }
@@ -142,11 +166,11 @@ pub fn setup(work_on_host: &Path, caches: &[&str]) -> Result<Layout> {
     let resolv_target = fs::canonicalize("/etc/resolv.conf").ok();
 
     bind(Path::new("/etc"), &l.etc_host)?;
-    overlay("/usr", &l.image.join("usr"), &l.work.join("usr.work"))?;
-    overlay("/etc", &l.etc_upper, &l.work.join("etc.work"))?;
-    let opt = Path::new("/opt");
-    if opt.symlink_metadata().map(|m| m.is_dir()).unwrap_or(false) {
-        overlay("/opt", &l.image.join("opt"), &l.work.join("opt.work"))?;
+    overlay("/usr", &base.join("usr"), &l.image.join("usr"), &l.work.join("usr.work"))?;
+    overlay("/etc", Path::new("/etc"), &l.etc_upper, &l.work.join("etc.work"))?;
+    let is_dir = |p: &Path| p.symlink_metadata().is_ok_and(|m| m.is_dir());
+    if is_dir(Path::new("/opt")) && is_dir(&base.join("opt")) {
+        overlay("/opt", &base.join("opt"), &l.image.join("opt"), &l.work.join("opt.work"))?;
     }
 
     populate_var(&l.var)?;

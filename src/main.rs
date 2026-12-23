@@ -3,6 +3,7 @@ mod copr;
 mod db;
 mod deploy;
 mod etc;
+mod next;
 mod sandbox;
 mod solver;
 mod state;
@@ -10,6 +11,7 @@ mod util;
 
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
+use next::NextImage;
 use state::*;
 use std::fs;
 use std::io::IsTerminal;
@@ -98,11 +100,17 @@ enum Cmd {
         /// Only report whether updates are available (exit code 77 if there are none)
         #[arg(long)]
         check: bool,
-        /// Run `bootc upgrade` first; the layer follows on the next boot
+        /// Run `bootc upgrade` first. With a new image, build the layer for that one
         #[arg(long)]
         bootc: bool,
         #[command(flatten)]
         tx: Tx,
+    },
+    /// Build the layer for the image that boots next (done by itself after `bootc upgrade`)
+    Prepare {
+        /// Use the image unpacked in this directory instead of the staged one
+        #[arg(long, value_name = "DIR")]
+        root: Option<std::path::PathBuf>,
     },
     /// Rebuild from scratch even if nothing changed
     Rebuild {
@@ -279,7 +287,7 @@ fn privileged(cmd: Cmd) -> Result<()> {
     if let Cmd::Internal { what, arg } = &cmd {
         return match (what.as_str(), arg) {
             ("build", Some(d)) => build::main(Path::new(d)),
-            ("base-id", _) => deploy::print_base_id(),
+            ("base-id", Some(next)) => deploy::print_base_id(next),
             ("boot-select", _) => deploy::boot_select(),
             ("boot-units", _) => deploy::boot_units(),
             ("rebuild-if-stale", _) => rebuild_if_stale(),
@@ -306,9 +314,27 @@ fn privileged(cmd: Cmd) -> Result<()> {
         Cmd::Upgrade { check, bootc, tx } => {
             if bootc {
                 run(Command::new("bootc").arg("upgrade"))?;
+                if let Some(next) = NextImage::staged()? {
+                    prepare(next)?;
+                    println!("Reboot to use the new image.");
+                    return Ok(());
+                }
             }
             let tx = if check { Tx { dry_run: true, ..tx } } else { tx };
             transact(r, &tx, if check { Mode::Check } else { Mode::Upgrade })
+        }
+        Cmd::Prepare { root } => {
+            let next = match root {
+                Some(p) => Some(NextImage::Tree(fs::canonicalize(p)?)),
+                None => NextImage::staged()?,
+            };
+            match next {
+                Some(n) => prepare(n),
+                None => {
+                    println!("No new image is staged.");
+                    Ok(())
+                }
+            }
         }
         Cmd::Rebuild { tx } => transact(r, &tx, Mode::Force),
         Cmd::Override { cmd } => match cmd {
@@ -472,7 +498,7 @@ enum Mode {
 }
 
 fn transact(req: Request, tx: &Tx, mode: Mode) -> Result<()> {
-    let mut st = State::load()?;
+    let st = State::load()?;
     let current = st.current_manifest()?;
     if req.is_empty() {
         if mode == Mode::Check {
@@ -493,37 +519,16 @@ fn transact(req: Request, tx: &Tx, mode: Mode) -> Result<()> {
         return Ok(());
     }
 
-    let work = root("work");
-    if work.exists() {
-        fs::remove_dir_all(&work).context("clearing the work directory")?;
-    }
-    fs::create_dir_all(&work)?;
-    let done = build_and_apply(&req, tx, mode, &mut st, current.as_ref(), &work);
-    let _ = fs::remove_dir_all(&work);
-    done
-}
-
-fn build_and_apply(
-    req: &Request,
-    tx: &Tx,
-    mode: Mode,
-    st: &mut State,
-    current: Option<&Manifest>,
-    work: &Path,
-) -> Result<()> {
     let job = build::Job {
         request: req.clone(),
-        previous: current.cloned(),
+        previous: st.etc_manifest()?,
         refresh: matches!(mode, Mode::Upgrade | Mode::Check) && !tx.cache_only,
         cache_only: tx.cache_only,
+        next: None,
     };
-    write_json(&work.join("job.json"), &job)?;
-    let st_build =
-        Command::new(std::env::current_exe()?).args(["internal", "build"]).arg(work).status()?;
-    if !st_build.success() {
-        bail!("the layer was not built; nothing changed");
-    }
-    let mut m: Manifest = read_json(&work.join("manifest.json"))?.context("no manifest")?;
+    let built = Built::new(&job)?;
+    let m = &built.manifest;
+    let current = current.as_ref();
 
     let same = current.is_some_and(|c| c.packages == m.packages && c.base_id == m.base_id);
     let empty = Default::default();
@@ -535,10 +540,11 @@ fn build_and_apply(
     if same && mode != Mode::Force {
         if mode == Mode::Check {
             println!("No updates available.");
+            drop(built);
             std::process::exit(77);
         }
         // The request may still differ, e.g. a dependency that is now wanted explicitly.
-        if !tx.dry_run && current.is_some_and(|c| c.request == *req) {
+        if !tx.dry_run && current.is_some_and(|c| c.request == req) {
             println!("Nothing to do.");
             return Ok(());
         }
@@ -556,35 +562,124 @@ fn build_and_apply(
         }
     }
 
-    m.id = st.next_id.max(1);
-    let g = gen_dir(m.id);
-    if g.exists() {
-        fs::remove_dir_all(&g)?;
-    }
-    fs::create_dir_all(&g)?;
-    let layer = if work.join("layer.raw").exists() {
-        ("layer.raw", "layer.raw")
-    } else {
-        ("image", "layer")
-    };
-    for (from, to) in [layer, ("etc", "etc"), ("lines", "lines"), ("var.new", "var")] {
-        fs::rename(work.join(from), g.join(to)).with_context(|| format!("storing {to}"))?;
-    }
-    write_json(&g.join("manifest.json"), &m)?;
-    st.next_id = m.id + 1;
-    st.save()?;
-    deploy::switch(Some(m.id), !tx.staged)?;
+    let id = built.store()?;
+    deploy::switch(Some(id), !tx.staged)?;
     req.save()?;
     prune(2)?;
     if tx.staged {
-        println!(
-            "Generation {} will be used from the next boot (or `rpm-sysext apply-live`).",
-            m.id
-        );
+        println!("Generation {id} will be used from the next boot (or `rpm-sysext apply-live`).");
     } else {
-        println!("Generation {} is live.", m.id);
+        println!("Generation {id} is live.");
     }
+    prepare_again();
     Ok(())
+}
+
+/// The result of a build that has not been stored as a generation yet.
+struct Built {
+    manifest: Manifest,
+    work: std::path::PathBuf,
+}
+
+impl Built {
+    fn new(job: &build::Job) -> Result<Self> {
+        let work = root("work");
+        if work.exists() {
+            fs::remove_dir_all(&work).context("clearing the work directory")?;
+        }
+        fs::create_dir_all(&work)?;
+        let mut built = Built { manifest: Manifest::default(), work };
+        write_json(&built.work.join("job.json"), job)?;
+        let status = Command::new(std::env::current_exe()?)
+            .args(["internal", "build"])
+            .arg(&built.work)
+            .status()?;
+        if !status.success() {
+            bail!("the layer was not built; nothing changed");
+        }
+        built.manifest = read_json(&built.work.join("manifest.json"))?.context("no manifest")?;
+        Ok(built)
+    }
+
+    fn store(mut self) -> Result<u64> {
+        let mut st = State::load()?;
+        let id = st.next_id.max(1);
+        self.manifest.id = id;
+        let g = gen_dir(id);
+        if g.exists() {
+            fs::remove_dir_all(&g)?;
+        }
+        fs::create_dir_all(&g)?;
+        let layer = if self.work.join("layer.raw").exists() {
+            ("layer.raw", "layer.raw")
+        } else {
+            ("image", "layer")
+        };
+        for (from, to) in [layer, ("etc", "etc"), ("lines", "lines"), ("var.new", "var")] {
+            fs::rename(self.work.join(from), g.join(to))
+                .with_context(|| format!("storing {to}"))?;
+        }
+        write_json(&g.join("manifest.json"), &self.manifest)?;
+        st.next_id = id + 1;
+        st.save()?;
+        Ok(id)
+    }
+}
+
+impl Drop for Built {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.work);
+    }
+}
+
+/// Build the layer for an image that is not running yet, so that it is there on first boot.
+fn prepare(next: NextImage) -> Result<()> {
+    let request = Request::load()?;
+    if request.is_empty() {
+        println!("No packages are layered.");
+        return Ok(());
+    }
+    let st = State::load()?;
+    let base = deploy::base_id(Some(&next))?;
+    let fits = |m: &Manifest| m.base_id == base && m.request == request;
+    let id = match generations()?.into_iter().find(fits) {
+        Some(m) => {
+            println!("Generation {} already fits the staged image.", m.id);
+            m.id
+        }
+        None => {
+            let mut job = build::Job {
+                request: request.clone(),
+                previous: st.etc_manifest()?,
+                refresh: true,
+                cache_only: false,
+                next: Some(next.clone()),
+            };
+            let built = Built::new(&job).or_else(|_| {
+                eprintln!("Trying again with cached metadata and packages.");
+                (job.refresh, job.cache_only) = (false, true);
+                Built::new(&job)
+            })?;
+            if built.manifest.base_id != base {
+                bail!("the staged image changed during the build");
+            }
+            built.store()?
+        }
+    };
+    let mut st = State::load()?;
+    st.prepared = Some(Prepared { image: next, id });
+    st.save()?;
+    prune(2)?;
+    println!("Generation {id} is ready for the next image.");
+    Ok(())
+}
+
+/// After a change, the layer built ahead no longer has what was asked for.
+fn prepare_again() {
+    if next::is_staged() {
+        println!("The layer for the staged image is updated in the background.");
+        try_run("systemctl", ["start", "--no-block", "rpm-sysext-prepare.service"]);
+    }
 }
 
 fn rebuild_if_stale() -> Result<()> {
@@ -596,7 +691,7 @@ fn rebuild_if_stale() -> Result<()> {
         return Ok(());
     }
     let req = Request::load()?;
-    let base = deploy::base_id()?;
+    let base = deploy::base_id(None)?;
     // Booted back into an image we already have a layer for?
     if let Some(m) = generations()?.iter().find(|m| m.base_id == base && m.request == req) {
         return deploy::switch(Some(m.id), true);
@@ -613,7 +708,7 @@ fn rebuild_if_stale() -> Result<()> {
 
 fn rollback(to: Option<u64>, live: bool) -> Result<()> {
     let st = State::load()?;
-    let base = deploy::base_id()?;
+    let base = deploy::base_id(None)?;
     let target = match to {
         Some(id) => load_generation(id)?,
         None => generations()?
@@ -630,20 +725,31 @@ fn rollback(to: Option<u64>, live: bool) -> Result<()> {
     deploy::switch(Some(target.id), live)?;
     target.request.save()?;
     println!("Generation {} is {}.", target.id, if live { "live" } else { "staged" });
+    prepare_again();
     Ok(())
 }
 
-/// Keep the current generation plus `keep` older ones per base image.
+/// Keep the current generation plus `keep` older ones per base image, for the last few images.
 fn prune(keep: usize) -> Result<()> {
+    // bootc has at most a running, a staged and a rollback image (pinned ones aside).
+    const IMAGES: usize = 3;
     let st = State::load()?;
-    let mut per_base = std::collections::HashMap::<String, usize>::new();
-    for m in generations()? {
-        if Some(m.id) == st.current {
-            continue;
+    let gens = generations()?;
+    let needed = [st.current, st.prepared.as_ref().map(|p| p.id)];
+    let mut per_base: Vec<(&str, usize)> = Vec::new();
+    for m in gens.iter().filter(|m| needed.contains(&Some(m.id))) {
+        if !per_base.iter().any(|(b, _)| *b == m.base_id) {
+            per_base.push((&m.base_id, 0));
         }
-        let n = per_base.entry(m.base_id.clone()).or_default();
-        *n += 1;
-        if *n > keep {
+    }
+    for m in gens.iter().filter(|m| !needed.contains(&Some(m.id))) {
+        let known = per_base.iter().position(|(b, _)| *b == m.base_id);
+        let i = known.unwrap_or_else(|| {
+            per_base.push((&m.base_id, 0));
+            per_base.len() - 1
+        });
+        per_base[i].1 += 1;
+        if i >= IMAGES || per_base[i].1 > keep {
             fs::remove_dir_all(gen_dir(m.id))?;
         }
     }
@@ -735,6 +841,7 @@ fn status(json: bool, verbose: bool) -> Result<()> {
         let note = match (cur, live) {
             (true, false) => " (staged)",
             (_, true) => " (live)",
+            _ if st.prepared.as_ref().is_some_and(|p| p.id == m.id) => " (for the next image)",
             _ => "",
         };
         println!("{} {}{note}  {date}", if cur { "●" } else { " " }, m.id);

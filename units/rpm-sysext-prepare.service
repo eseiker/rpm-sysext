@@ -1,0 +1,10 @@
+[Unit]
+Description=Build the rpm-sysext layer for the staged image
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+Nice=10
+IOSchedulingClass=idle
+ExecStart=/var/lib/rpm-sysext/bin/rpm-sysext prepare

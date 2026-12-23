@@ -105,6 +105,42 @@ no 'command -v zsh'
 ok 'systemctl start rpm-sysext-rebuild'
 ok 'zsh -c true && systemctl is-active pcscd.socket'
 
+step 'the layer for the next image is built ahead'
+# Another image: the same files with one package less in the database.
+ok 'mkdir /var/next && unshare -m sh -c "umount /usr && cp -a /usr /var/next/"'
+ok 'rpm --dbpath "/var/next$(realpath "$(rpm -E %_dbpath)")" -e --justdb --nodeps --noscripts --notriggers nano'
+rs install -y words
+old=$(box cat /etc/rpm-sysext/generation)
+rs prepare --root /var/next
+ok 'rpm -q nano && zsh -c true && systemctl is-active pcscd.socket'
+ok 'rpm-sysext status | grep "for the next image"'
+[[ $(box cat /etc/rpm-sysext/generation) == "$old" ]] || fail 'prepare changed the running system'
+boot() {
+    ok 'systemctl stop systemd-sysext pcscd.socket pcscd.service'
+    ok "$1"
+    ok 'systemctl restart rpm-sysext-select && systemctl start systemd-sysext && systemctl restart rpm-sysext-units'
+    no 'test -e /run/rpm-sysext/stale'
+    ok 'zsh -c true && test -e /usr/share/dict/words'
+    ok 'for i in 1 2 3 4 5; do systemctl is-active pcscd.socket && exit; sleep 1; done; exit 1'
+}
+boot 'mount --bind /var/next/usr /usr && mount -o remount,ro,bind /usr'
+no 'rpm -q nano'
+[[ $(box cat /etc/rpm-sysext/generation) != "$old" ]] || fail 'the prepared layer was not used'
+boot 'umount /usr'
+ok 'rpm -q nano'
+[[ $(box cat /etc/rpm-sysext/generation) == "$old" ]] || fail 'the old layer was not used again'
+# Back on the other image after a change: its old layer is used until a new one is built.
+boot 'mount --bind /var/next/usr /usr && mount -o remount,ro,bind /usr'
+rs uninstall -y words
+no 'test -e /usr/share/dict/words'
+ok 'systemctl stop systemd-sysext && umount /usr'
+ok 'systemctl restart rpm-sysext-select && systemctl start systemd-sysext'
+ok 'zsh -c true && test -e /usr/share/dict/words && test -e /run/rpm-sysext/stale'
+ok 'systemctl restart rpm-sysext-units'
+ok 'for i in $(seq 120); do test -e /run/rpm-sysext/stale || exit 0; sleep 1; done; exit 1'
+ok 'zsh -c true && ! test -e /usr/share/dict/words'
+ok 'rm -rf /var/next'
+
 step 'copr'
 refused copr enable -y no-such-owner/no-such-project
 rs install -y --copr "${COPR:-atim/lazygit}" "${COPR_PACKAGE:-lazygit}"

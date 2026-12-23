@@ -1,0 +1,9 @@
+[Unit]
+Description=Watch for a staged image that needs a layer
+
+[Path]
+PathChanged=/run/composefs/staged-deployment
+PathChanged=/run/ostree/staged-deployment
+
+[Install]
+WantedBy=paths.target
