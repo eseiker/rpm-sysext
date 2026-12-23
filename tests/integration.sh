@@ -13,11 +13,11 @@ engine=${ENGINE:-podman}
 cleanup() { $engine rm -fv "$name" >/dev/null 2>&1 || true; }
 trap cleanup EXIT
 
-$engine run -d --name "$name" --privileged --volume /var --volume "$binary:/run-me:ro" \
+$engine run -d --name "$name" --privileged --stop-signal SIGRTMIN+3 --volume /var --volume "$binary:/run-me:ro" \
     ${ENGINE_ARGS:-} --entrypoint /bin/sh "$image" -c \
     'for u in NetworkManager systemd-resolved firewalld; do ln -sf /dev/null /etc/systemd/system/$u.service; done
      dns=$(cat /etc/resolv.conf); if [ -L /etc/resolv.conf ]; then rm /etc/resolv.conf; echo "$dns" >/etc/resolv.conf; fi
-     mount --make-rshared / && mount --bind /usr /usr && mount -o remount,ro,bind /usr &&
+     mount --make-rshared / && mount --bind "$(cat /var/boot 2>/dev/null)/usr" /usr && mount -o remount,ro,bind /usr &&
      exec /sbin/init' >/dev/null
 
 box() { $engine exec "$name" "$@"; }
@@ -48,13 +48,23 @@ ok() { box sh -c "$1" >/dev/null 2>&1 || fail "$1"; }
 no() { if box sh -c "$1" >/dev/null 2>&1; then fail "should not hold: $1"; fi; }
 etc() { box find /etc -xdev ! -path '/etc/systemd/system*' ! -name ld.so.cache -printf '%p %y %m %u:%g %s\n' | sort; }
 
-state=
-for _ in $(seq 60); do
-    state=$(box systemctl is-system-running 2>/dev/null || true)
-    case $state in running | degraded) break ;; esac
-    sleep 1
-done
-[[ -n ${state:-} ]] || fail 'systemd did not start in the container'
+started() {
+    for _ in $(seq 60); do
+        case $(box systemctl is-system-running 2>/dev/null || true) in running | degraded) return ;; esac
+        sleep 1
+    done
+    fail 'systemd did not start in the container'
+}
+# Reboot into the image unpacked in this directory, or the original one. Like with bootc, /var
+# stays. /etc stays as well, which is what bootc arranges when it updates.
+boot() {
+    printf 'boot %s\n' "${1:-the original image}"
+    box sh -c "echo '${1:-}' >/var/boot"
+    $engine restart --time 60 "$name" >/dev/null
+    started
+}
+
+started
 box sh -c '. /etc/os-release; echo "$PRETTY_NAME, $(uname -m), $(getconf PAGESIZE) byte pages"'
 no 'touch /usr/x'
 ok 'curl -sS -o /dev/null https://mirrors.fedoraproject.org/' # the container has a network
@@ -115,28 +125,26 @@ rs prepare --root /var/next
 ok 'rpm -q nano && zsh -c true && systemctl is-active pcscd.socket'
 ok 'rpm-sysext status | grep "for the next image"'
 [[ $(box cat /etc/rpm-sysext/generation) == "$old" ]] || fail 'prepare changed the running system'
-boot() {
-    ok 'systemctl stop systemd-sysext pcscd.socket pcscd.service'
-    ok "$1"
-    ok 'systemctl restart rpm-sysext-select && systemctl start systemd-sysext && systemctl restart rpm-sysext-units'
+complete() {
     no 'test -e /run/rpm-sysext/stale'
-    ok 'zsh -c true && test -e /usr/share/dict/words'
-    ok 'for i in 1 2 3 4 5; do systemctl is-active pcscd.socket && exit; sleep 1; done; exit 1'
+    no 'journalctl -b -u rpm-sysext-rebuild | grep Starting'
+    ok 'zsh -c true && test -e /usr/share/dict/words && systemctl is-active pcscd.socket'
 }
-boot 'mount --bind /var/next/usr /usr && mount -o remount,ro,bind /usr'
+boot /var/next
+complete
 no 'rpm -q nano'
 [[ $(box cat /etc/rpm-sysext/generation) != "$old" ]] || fail 'the prepared layer was not used'
-boot 'umount /usr'
+boot
+complete
 ok 'rpm -q nano'
 [[ $(box cat /etc/rpm-sysext/generation) == "$old" ]] || fail 'the old layer was not used again'
 # Back on the other image after a change: its old layer is used until a new one is built.
-boot 'mount --bind /var/next/usr /usr && mount -o remount,ro,bind /usr'
+boot /var/next
+complete
 rs uninstall -y words
 no 'test -e /usr/share/dict/words'
-ok 'systemctl stop systemd-sysext && umount /usr'
-ok 'systemctl restart rpm-sysext-select && systemctl start systemd-sysext'
-ok 'zsh -c true && test -e /usr/share/dict/words && test -e /run/rpm-sysext/stale'
-ok 'systemctl restart rpm-sysext-units'
+boot
+ok 'journalctl -b -u systemd-sysext | grep "Using extensions" | head -n 1 | grep ", "'
 ok 'for i in $(seq 120); do test -e /run/rpm-sysext/stale || exit 0; sleep 1; done; exit 1'
 ok 'zsh -c true && ! test -e /usr/share/dict/words'
 ok 'rm -rf /var/next'
