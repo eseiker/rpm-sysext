@@ -71,12 +71,15 @@ jobs:
     steps:
       - run: |
           if [ -z "$COPR_WEBHOOK" ]; then echo "::notice::COPR_WEBHOOK is not set, not building"; exit; fi
-          # However it was pasted: with a line break, as a curl command, without the package
+          # However it was pasted: with a line break, as a curl command, without the package,
+          # or the address for GitHub's own webhooks, which has the same ID and token
           url=$(grep -oE 'https://[^[:space:]"<>]+' <<<"$COPR_WEBHOOK" | head -n 1)
           url=${url%/}
           url=${url%/rpm-sysext}/rpm-sysext/
+          url=$(sed -E 's#/webhooks/[a-z]+/#/webhooks/custom/#' <<<"$url")
           echo "::add-mask::$url"
-          curl -fsS -X POST "$url"
+          curl -sS --fail-with-body -X POST "$url" | head -c 300
+        shell: bash # with pipefail
         env:
           COPR_WEBHOOK: ${{ secrets.COPR_WEBHOOK }}
 
