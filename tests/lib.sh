@@ -18,6 +18,7 @@ box() { $engine exec "$name" "$@"; }
 step() { printf '\n=== %s\n' "$*"; }
 fail() {
     local log
+    box sh -c "systemctl --no-pager --no-legend list-units --failed; journalctl --no-pager -o cat -n 40 -u '$tool-*' -u systemd-sysext -u pcscd.socket" >&2 || true
     log=$(box journalctl -b --no-pager -n 40 2>&1 || $engine logs --tail 40 "$name" 2>&1 || true)
     printf 'FAILED: %s\n%s\n' "$*" "$log" >&2
     if [[ -n ${GITHUB_ACTIONS:-} ]]; then
