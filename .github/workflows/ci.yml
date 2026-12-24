@@ -3,7 +3,6 @@ name: CI
 on:
   push:
     branches: [main]
-    tags: ["v*"]
   pull_request:
 
 permissions:
@@ -105,11 +104,32 @@ jobs:
       - run: sudo modprobe -a erofs overlay || true
       - run: sudo --preserve-env=GITHUB_ACTIONS tests/offline.sh ${{ matrix.image }} ${{ matrix.backend }} rpm-sysext-x86_64
 
+  # A new version in Cargo.toml is a release, and gets its tag here.
+  release:
+    if: github.event_name == 'push'
+    needs: [check, integration, backends, offline]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: rpm-sysext-*
+          merge-multiple: true
+      - run: |
+          tag=v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          if gh release view "$tag" >/dev/null 2>&1; then echo "$tag is released"; exit; fi
+          sha256sum rpm-sysext-x86_64 rpm-sysext-aarch64 >SHA256SUMS
+          gh release create "$tag" --target "$GITHUB_SHA" --generate-notes rpm-sysext-x86_64 rpm-sysext-aarch64 SHA256SUMS
+        env:
+          GH_TOKEN: ${{ github.token }}
+
   # Users get what COPR builds from a program that runs in early boot, so only build commits
   # that passed. The secret is the project's custom webhook, ending in the package name.
   copr:
     if: github.event_name == 'push'
-    needs: [check, integration, backends, offline]
+    needs: release # .copr/Makefile looks for the tag
     runs-on: ubuntu-24.04
     steps:
       - run: |
@@ -125,20 +145,3 @@ jobs:
         shell: bash # with pipefail
         env:
           COPR_WEBHOOK: ${{ secrets.COPR_WEBHOOK }}
-
-  release:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [check, integration, backends, offline]
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/download-artifact@v7
-        with:
-          pattern: rpm-sysext-*
-          merge-multiple: true
-      - run: sha256sum rpm-sysext-x86_64 rpm-sysext-aarch64 > SHA256SUMS
-      - run: gh release create "$GITHUB_REF_NAME" --generate-notes rpm-sysext-x86_64 rpm-sysext-aarch64 SHA256SUMS
-        env:
-          GH_TOKEN: ${{ github.token }}
