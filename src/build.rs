@@ -33,6 +33,14 @@ pub fn main(work: &Path) -> Result<()> {
     sandbox::enter_private_mounts()?;
     sandbox::reveal_base()?;
     sandbox::assert_usr_locked()?;
+    // Out of sight once /var is replaced.
+    if let Some(p) = &job.previous {
+        let (from, to) = (gen_dir(p.id).join("etc"), work.join("etc.prev"));
+        fs::create_dir_all(&to)?;
+        if from.is_dir() {
+            sandbox::bind(&from, &to)?;
+        }
+    }
     let image = match &job.next {
         Some(n) => Image::unpacked(n.mount(work)?),
         None => Image::booted(&work.join("booted"))?,
@@ -110,7 +118,7 @@ pub fn main(work: &Path) -> Result<()> {
         inactive.into_iter().map(|(_, s)| s.rsplit("/local/").next().unwrap_or(&s).into());
     let after = db.installed()?;
     for (k, v) in &locked {
-        if after.get(k) != Some(v) {
+        if after.get(k) != Some(v) && (after.contains_key(k) || !db.disappeared(k)) {
             bail!(
                 "{k} belongs to the base image but the transaction would change it; use `override`"
             );
@@ -248,14 +256,10 @@ fn collect_etc(l: &Layout, m: &mut Manifest, db: &dyn Database, solver: &dyn Sol
             }
             continue;
         }
-        // Present on the host for a reason other than the generation we are replacing?
-        let foreign = exists(&host)
-            && match prev.get(&rel) {
-                Some(EtcEntry::Dir) => false,
-                Some(p) => !crate::etc::matches(&host, p)?,
-                None => true,
-            };
-        if foreign {
+        // Present on the host for a reason other than the generation we are replacing? A file
+        // of ours that was edited does not count: it stays on record, so that it does not come
+        // back when it is deleted one day.
+        if exists(&host) && !prev.contains_key(&rel) {
             if meta.is_file() && host.is_file() && sha256(e.path())? != sha256(&host)? {
                 eprintln!("note: keeping existing /etc/{rel}");
             }
@@ -268,6 +272,21 @@ fn collect_etc(l: &Layout, m: &mut Manifest, db: &dyn Database, solver: &dyn Sol
             continue;
         }
         m.etc.insert(rel, crate::etc::describe(&dst)?);
+    }
+    // Edited files keep the package manager from writing its own version in their place.
+    for (rel, _) in prev.iter().filter(|(_, e)| matches!(e, EtcEntry::File { .. })) {
+        let now = Path::new("/etc").join(rel);
+        if m.etc.contains_key(rel) || !exists(&now) || db.owner(&now)?.is_none() {
+            continue;
+        }
+        let new = db.copies().0.iter().map(|s| Path::new("/etc").join(format!("{rel}{s}")));
+        let own = new.chain([l.work.join("etc.prev").join(rel)]).find(|p| exists(p));
+        let dst = out.join(rel);
+        if let Some(own) = own.filter(|_| !exists(&dst)) {
+            fs::create_dir_all(dst.parent().unwrap())?;
+            copy_node(&own, &dst)?;
+            m.etc.insert(rel.clone(), crate::etc::describe(&dst)?);
+        }
     }
     if policy {
         eprintln!("warning: the layer contains SELinux policy modules; they are not loaded");

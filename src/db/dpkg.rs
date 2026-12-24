@@ -20,6 +20,8 @@ pub struct Dpkg;
 
 const LAYERED: &str = "/usr/lib/sysimage/dpkg";
 const HOST: &str = "/var/lib/dpkg";
+/// Of the transactions in the sandbox.
+pub const LOG: &str = "/run/sysext-solver/dpkg.log";
 /// What was in `HOST` before the first layer.
 const ASIDE: &str = "/var/lib/dpkg.before-sysext";
 
@@ -122,6 +124,16 @@ impl Database for Dpkg {
         Ok(q.lines().filter_map(entry).collect())
     }
 
+    fn disappeared(&self, key: &str) -> bool {
+        // 2026-12-24 19:17:44 disappear linux-modules-rpi4:arm64 6.12-1 <none>
+        let Some((name, _)) = key.rsplit_once('.') else { return false };
+        fs::read_to_string(LOG).unwrap_or_default().lines().any(|l| {
+            let mut f = l.split(' ').skip(2);
+            f.next() == Some("disappear")
+                && f.next().is_some_and(|p| p.split(':').next() == Some(name))
+        })
+    }
+
     fn provides(&self, spec: &str) -> bool {
         const F: &str = "${db:Status-Abbrev}\t${Package}\t${Version}\t${Provides}\n";
         if spec.contains(['*', '?', '[', '^', '$']) {
@@ -196,10 +208,8 @@ impl Database for Dpkg {
         Ok((name.into(), file.replace(':', "%3a")))
     }
 
-    fn is_leftover(&self, name: &str) -> bool {
-        [".dpkg-old", ".dpkg-dist", ".dpkg-new", ".dpkg-tmp", ".ucf-old", ".ucf-dist"]
-            .iter()
-            .any(|s| name.ends_with(s))
+    fn copies(&self) -> (&'static [&'static str], &'static [&'static str]) {
+        (&[".dpkg-dist", ".dpkg-new", ".ucf-dist"], &[".dpkg-old", ".dpkg-tmp", ".ucf-old"])
     }
 
     fn private_var(&self) -> &'static [&'static str] {

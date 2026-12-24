@@ -40,6 +40,9 @@ ok 'echo "# mine" >> /etc/httpd/conf.d/welcome.conf && rm /etc/httpd/conf.d/user
 rs rebuild -y
 ok 'grep -q mine /etc/httpd/conf.d/welcome.conf'
 no 'test -e /etc/httpd/conf.d/userdir.conf'
+ok 'rm /etc/httpd/conf.d/welcome.conf'
+rs rebuild -y
+no 'test -e /etc/httpd/conf.d/welcome.conf'
 
 step 'override and rollback'
 rs override remove -y nano

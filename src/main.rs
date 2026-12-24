@@ -645,12 +645,14 @@ impl Built {
         }
         fs::create_dir_all(&g)?;
         let layer = if self.work.join("layer.raw").exists() {
-            ("layer.raw", "layer.raw")
+            ("layer.raw", format!("{}.raw", tool()))
         } else {
-            ("image", "layer")
+            ("image", tool().to_string())
         };
-        for (from, to) in [layer, ("etc", "etc"), ("lines", "lines"), ("var.new", "var")] {
-            fs::rename(self.work.join(from), g.join(to))
+        for (from, to) in
+            [layer, ("etc", "etc".into()), ("lines", "lines".into()), ("var.new", "var".into())]
+        {
+            fs::rename(self.work.join(from), g.join(&to))
                 .with_context(|| format!("storing {to}"))?;
         }
         write_json(&g.join("manifest.json"), &self.manifest)?;

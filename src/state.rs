@@ -146,14 +146,14 @@ pub fn gen_dir(id: u64) -> PathBuf {
     root("generations").join(id.to_string())
 }
 
-/// The layer is an image, or a plain directory where the base image has no mkfs.erofs.
+/// The layer is an image, or a plain directory where the base image has no mkfs.erofs. Newer
+/// versions of systemd take the name of the extension from here and not from the link to it.
+/// Layers from before 0.6 are called `layer`.
 pub fn layer(id: u64) -> PathBuf {
-    let raw = gen_dir(id).join("layer.raw");
-    if raw.exists() {
-        raw
-    } else {
-        gen_dir(id).join("layer")
-    }
+    let dir = gen_dir(id);
+    let names = [format!("{}.raw", tool()), tool().into(), "layer.raw".into(), "layer".into()];
+    let found = names.iter().map(|n| dir.join(n)).find(|p| p.exists());
+    found.unwrap_or_else(|| dir.join(tool()))
 }
 
 pub fn load_generation(id: u64) -> Result<Manifest> {

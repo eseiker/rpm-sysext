@@ -123,10 +123,14 @@ impl Database for Pacman {
         Ok((name, canonical))
     }
 
+    fn copies(&self) -> (&'static [&'static str], &'static [&'static str]) {
+        (&[".pacnew"], &[".pacsave", ".pacorig"])
+    }
+
     fn is_leftover(&self, name: &str) -> bool {
+        let (new, old) = self.copies();
         // The keyring comes with the image; gpg only touches its caches.
-        name.starts_with("pacman.d/gnupg")
-            || [".pacnew", ".pacsave", ".pacorig"].iter().any(|s| name.ends_with(s))
+        name.starts_with("pacman.d/gnupg") || new.iter().chain(old).any(|s| name.ends_with(s))
     }
 
     fn private_var(&self) -> &'static [&'static str] {

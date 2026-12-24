@@ -111,8 +111,8 @@ impl Database for Rpm {
         Ok((name.into(), file.into()))
     }
 
-    fn is_leftover(&self, name: &str) -> bool {
-        [".rpmnew", ".rpmorig", ".rpmsave"].iter().any(|s| name.ends_with(s))
+    fn copies(&self) -> (&'static [&'static str], &'static [&'static str]) {
+        (&[".rpmnew"], &[".rpmorig", ".rpmsave"])
     }
 
     fn private_var(&self) -> &'static [&'static str] {

@@ -13,6 +13,7 @@ mod dpkg;
 mod pacman;
 mod rpm;
 
+pub use dpkg::LOG as DPKG_LOG;
 pub use pacman::{built as pacman_built, db_path as pacman_path};
 
 /// `name.arch` -> version
@@ -36,6 +37,11 @@ pub trait Database: Sync {
     }
 
     fn installed(&self) -> Result<Pkgs>;
+    /// Has this package (a key of `Pkgs`) gone although nobody removed it, because others have
+    /// taken over all of its files?
+    fn disappeared(&self, _key: &str) -> bool {
+        false
+    }
     /// Does an installed package satisfy this request? Patterns are left to the solver.
     fn provides(&self, spec: &str) -> bool;
     /// The names of the installed packages behind these requests and of all that need them.
@@ -45,8 +51,14 @@ pub trait Database: Sync {
     fn is_package_file(&self, path: &str) -> bool;
     /// (name, canonical file name) of a package file.
     fn identify(&self, file: &Path) -> Result<(String, String)>;
-    /// Copies of configuration files that upgrades leave behind.
-    fn is_leftover(&self, name: &str) -> bool;
+    /// Endings of the copies that are made of configuration files. The first ones are for new
+    /// versions next to files that were edited, the others for old versions.
+    fn copies(&self) -> (&'static [&'static str], &'static [&'static str]);
+    /// Something in /etc that is not worth keeping?
+    fn is_leftover(&self, name: &str) -> bool {
+        let (new, old) = self.copies();
+        new.iter().chain(old).any(|s| name.ends_with(s))
+    }
     /// Paths in /var that belong to the package manager and not to a package.
     fn private_var(&self) -> &'static [&'static str];
 }

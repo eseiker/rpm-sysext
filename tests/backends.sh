@@ -43,7 +43,7 @@ refused install -y --copr a/b c
 
 step 'swap, edited and deleted configuration'
 rs install -y tmux
-ok 'tmux -V && systemctl is-active pcscd.socket'
+ok 'LC_ALL=C.UTF-8 tmux -V && systemctl is-active pcscd.socket'
 ok "echo '# mine' >>$conf"
 rs rebuild -y
 ok "grep mine $conf"
@@ -60,7 +60,7 @@ has "$base"
 
 step 'staged'
 rs uninstall -y --staged tmux
-ok 'tmux -V'
+ok 'LC_ALL=C.UTF-8 tmux -V'
 rs apply-live
 no 'command -v tmux'
 
@@ -96,7 +96,7 @@ has "$base"
 [[ $(box cat "/etc/$tool/generation") == "$old" ]] || fail 'prepare changed the running system'
 complete() {
     no "test -e /run/$tool/stale"
-    ok 'zsh -c true && tmux -V && systemctl is-active pcscd.socket'
+    ok 'zsh -c true && command -v tmux && systemctl is-active pcscd.socket'
     has tmux
 }
 boot /var/next

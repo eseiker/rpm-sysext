@@ -37,7 +37,10 @@ refused() {
     printf '$ %s %s (must fail)\n' "$tool" "$*"
     if box "$tool" "$@" >/dev/null 2>&1; then fail "$tool $* should have failed"; fi
 }
-ok() { box sh -c "$1" >/dev/null 2>&1 || fail "$1"; }
+ok() {
+    local said
+    said=$(box sh -c "$1" 2>&1) || fail "$1: $(tail -n 5 <<<"$said")"
+}
 no() { if box sh -c "$1" >/dev/null 2>&1; then fail "should not hold: $1"; fi; }
 etc() { box find /etc -xdev ! -path '/etc/systemd/system*' ! -name ld.so.cache -printf '%p %y %m %u:%g %s\n' | sort; }
 

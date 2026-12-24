@@ -81,7 +81,8 @@ impl Solver for Apt {
                 copy_node(&e.path(), &parts.join(e.file_name()))?;
             }
         }
-        fs::write(parts.join("zz-sysext"), OVERRIDES)?;
+        let log = format!("Dpkg::Options {{ \"--log={}\"; }};\n", crate::db::DPKG_LOG);
+        fs::write(parts.join("zz-sysext"), format!("{OVERRIDES}{log}"))?;
         fs::write(
             Path::new(CONFIG).join("apt.conf"),
             format!(
