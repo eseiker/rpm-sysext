@@ -30,6 +30,23 @@ fn top_mount(target: &str) -> Result<Option<(String, String)>> {
         }))
 }
 
+/// Has something else than systemd-sysext put a writable overlay on /usr?
+pub fn usr_overlay() -> Result<bool> {
+    let mi = fs::read_to_string("/proc/self/mountinfo")?;
+    Ok(mi.lines().any(is_usr_overlay))
+}
+
+fn is_usr_overlay(line: &str) -> bool {
+    let Some((mount, fs)) = line.split_once(" - ") else { return false };
+    let mount: Vec<_> = mount.split(' ').collect();
+    let writable = mount.get(5).is_some_and(|o| o.split(',').any(|o| o == "rw"));
+    mount.get(4) == Some(&"/usr")
+        && writable
+        && fs.starts_with("overlay ")
+        && !fs.starts_with("overlay sysext ")
+        && fs.contains("upperdir=")
+}
+
 /// An image to look at.
 pub struct Image {
     /// `/` for the running one, without layers. Its /usr is the one of the image.
@@ -265,4 +282,20 @@ fn populate_var(var: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_usr_overlay;
+
+    #[test]
+    fn transient_overlay() {
+        let ours =
+            "177 88 0:57 / /usr rw,nodev shared:23 - overlay sysext rw,lowerdir=/a,upperdir=/b";
+        let bootc = "90 28 0:52 / /usr rw,relatime - overlay overlay rw,lowerdir=/usr,upperdir=/x";
+        let container =
+            "91 28 0:52 /usr /usr ro,relatime - overlay overlay rw,lowerdir=/l,upperdir=/x";
+        assert!(is_usr_overlay(bootc));
+        assert!(!is_usr_overlay(ours) && !is_usr_overlay(container));
+    }
 }

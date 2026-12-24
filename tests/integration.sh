@@ -67,6 +67,32 @@ ok 'tmux -V'
 rs apply-live
 no 'command -v tmux'
 
+step 'a merge that fails leaves everything as it was'
+# Stands in for the service of psboot's kernel bundle.
+ok 'mkdir -p "/run/modules/$(uname -r)" /usr/lib/modules 2>/dev/null
+    printf "[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=mount --bind /run/modules /usr/lib/modules\n" \
+        >/run/systemd/system/psboot-kernel.service
+    systemctl daemon-reload && systemctl start psboot-kernel'
+modules='test "$(ls /usr/lib/modules)" = "$(uname -r)"'
+ok "$modules"
+rs install -y words
+ok "$modules"
+# An extension on two overlays already, one level more than can be merged.
+ok 'mkdir -p /run/q/a/usr/lib/extension-release.d /run/q/b /run/q/u /run/q/w /run/q/m /var/lib/extensions/deep
+    echo ID=_any >/run/q/a/usr/lib/extension-release.d/extension-release.deep
+    mount -t overlay q -o lowerdir=/run/q/a,upperdir=/run/q/u,workdir=/run/q/w /run/q/m
+    mount -t overlay q -o lowerdir=/run/q/m:/run/q/b /var/lib/extensions/deep'
+refused install -y dos2unix
+ok "$modules"
+ok 'umount /var/lib/extensions/deep /run/q/m && rmdir /var/lib/extensions/deep'
+# Nothing can be merged with that extension around, which goes for the command as well.
+ok 'PATH=/var/lib/rpm-sysext/bin:$PATH; rpm-sysext status | grep "(staged)" && rpm-sysext apply-live'
+ok "$modules"
+ok 'zsh -c true && test -e /usr/share/dict/words && systemctl is-active pcscd.socket'
+no 'command -v dos2unix'
+rs uninstall -y words
+ok 'systemctl stop psboot-kernel; umount /usr/lib/modules; rm /run/systemd/system/psboot-kernel.service; systemctl daemon-reload'
+
 step 'a layer for another image is neither used nor lost'
 ok 'sed -i "s/\"base_id\": \"[0-9a-f]*\"/\"base_id\": \"0000000000000000\"/" /var/lib/rpm-sysext/generations/*/manifest.json'
 ok 'systemctl stop systemd-sysext && systemctl restart rpm-sysext-select && systemctl start systemd-sysext'

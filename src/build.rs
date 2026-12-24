@@ -402,8 +402,10 @@ fn write_image(l: &Layout, work: &Path, build: &str) -> Result<()> {
     if !["/usr/bin/mkfs.erofs", "/usr/sbin/mkfs.erofs"].iter().any(|p| Path::new(p).exists()) {
         return Ok(()); // The directory itself becomes the layer.
     }
+    // By default blocks are as large as the pages of this kernel, and one with smaller pages could
+    // not mount that.
     run(Command::new("mkfs.erofs")
-        .args(["--quiet", "-zlz4"])
+        .args(["--quiet", "-zlz4", "-b4096"])
         .arg(work.join("layer.raw"))
         .arg(&l.image)
         .stdout(std::process::Stdio::null()))

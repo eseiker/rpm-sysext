@@ -74,6 +74,12 @@ fn point_to(id: Option<u64>) -> Result<()> {
 
 /// Switch to generation `id` (or to none). With `live`, also merge it now.
 pub fn switch(id: Option<u64>, live: bool) -> Result<()> {
+    if live && sandbox::usr_overlay()? {
+        bail!(
+            "a transient overlay (bootc usr-overlay) is on /usr, and merging would fail or hide it. \
+             Reboot to drop it, or use --staged"
+        );
+    }
     let mut st = State::load()?;
     // Not necessarily the merged one, see `--staged` and image rollbacks.
     let old = st.etc_manifest()?;
@@ -93,25 +99,78 @@ pub fn switch(id: Option<u64>, live: bool) -> Result<()> {
         }
     }
 
-    let mut created = etc::transition(Path::new("/etc"), old.as_ref(), new.as_ref())?;
-    if let Some(m) = &new {
+    let before = st.clone();
+    put_in_place(&mut st, id, old.as_ref(), new.as_ref())?;
+    if live {
+        if let Err(e) = refresh() {
+            return Err(go_back(before, new.as_ref(), old.as_ref(), merged.as_ref(), e));
+        }
+        merged_now(merged.as_ref(), new.as_ref())?;
+        follow_package();
+    }
+    let _ = fs::remove_file(boot_flag());
+    Ok(())
+}
+
+/// Everything that makes a generation the current one, except merging it.
+fn put_in_place(
+    st: &mut State,
+    id: Option<u64>,
+    old: Option<&Manifest>,
+    new: Option<&Manifest>,
+) -> Result<()> {
+    let mut created = etc::transition(Path::new("/etc"), old, new)?;
+    if let Some(m) = new {
         etc::merge_lines(m.id)?;
-        created.extend(etc::populate_var(m.id, old.as_ref().map(|o| o.id))?);
+        created.extend(etc::populate_var(m.id, old.map(|o| o.id))?);
     }
     restorecon(&created);
-    mark_etc(new.as_ref())?;
+    mark_etc(new)?;
     point_to(id)?;
     st.current = id;
     if st.prepared.as_ref().map(|p| p.id) == id {
         st.prepared = None;
     }
-    st.save()?;
-    if live {
-        merge_now(merged.as_ref(), new.as_ref())?;
-        follow_package();
+    st.save()
+}
+
+/// After merging failed: systemd-sysext takes the old layer off before it knows whether the new
+/// one works, so there is none now.
+fn go_back(
+    mut st: State,
+    failed: Option<&Manifest>,
+    old: Option<&Manifest>,
+    merged: Option<&Manifest>,
+    why: anyhow::Error,
+) -> anyhow::Error {
+    let id = st.current;
+    let undo = put_in_place(&mut st, id, failed, old).and_then(|()| {
+        // `current` may have been waiting for a reboot, and what was merged is what has to return.
+        point_to(merged.map(|m| m.id))?;
+        let again = refresh();
+        point_to(id)?;
+        again
+    });
+    match undo.and_then(|()| merged.map_or(Ok(()), start_units)) {
+        Ok(()) => why.context("nothing changed, what was there before is back"),
+        Err(e) => why.context(format!(
+            "no layer is merged now, and the one from before did not come back either ({e:#}); \
+             it is used again from the next boot"
+        )),
     }
-    let _ = fs::remove_file(boot_flag());
-    Ok(())
+}
+
+/// systemd-sysext keeps what is mounted below /usr, but loses it when merging fails. psboot's
+/// kernel bundle has its modules there, and without them no driver loads any more.
+fn remount_modules() {
+    let Ok(release) = fs::read_to_string("/proc/sys/kernel/osrelease") else { return };
+    let service = "psboot-kernel.service";
+    let active = || Command::new("systemctl").args(["is-active", "--quiet", service]).status();
+    if !Path::new("/usr/lib/modules").join(release.trim()).exists()
+        && active().is_ok_and(|s| s.success())
+    {
+        try_run("systemctl", ["restart", service]);
+    }
 }
 
 /// Reload, not restart: that swaps the merged tree in one step. With a restart, systemd
@@ -119,10 +178,11 @@ pub fn switch(id: Option<u64>, live: bool) -> Result<()> {
 fn refresh() -> Result<()> {
     run(Command::new("systemctl").args(["reload-or-restart", "systemd-sysext.service"]))
         .context("merging extensions")
+        .inspect_err(|_| remount_modules())
 }
 
-fn merge_now(old: Option<&Manifest>, new: Option<&Manifest>) -> Result<()> {
-    refresh()?;
+/// Tell the running system about it.
+fn merged_now(old: Option<&Manifest>, new: Option<&Manifest>) -> Result<()> {
     crate::db::host()?.expose(new.is_some())?;
     try_run("systemctl", ["daemon-reload"]);
     try_run("ldconfig", ["-X"]);
@@ -266,6 +326,7 @@ pub fn boot_select() -> Result<()> {
 }
 
 pub fn boot_units() -> Result<()> {
+    remount_modules();
     if let Some(m) = merged_generation()? {
         if !m.udev_rules.is_empty() {
             try_run("udevadm", ["control", "--reload"]);
