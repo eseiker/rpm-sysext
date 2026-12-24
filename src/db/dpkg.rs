@@ -77,7 +77,9 @@ impl Database for Dpkg {
     fn stage(&self, image: &Image, l: &Layout) -> Result<()> {
         let layered = Path::new(LAYERED);
         if !layered.join("status").exists() {
-            let from = in_image(image).context("no dpkg database in the image")?;
+            // The /usr of the image is in place by now, and where it came from may be hidden.
+            let here = Image { root: "/".into(), bare: image.bare.clone() };
+            let from = in_image(&here).context("no dpkg database in the image")?;
             fs::create_dir_all(layered.parent().unwrap())?;
             for e in WalkDir::new(&from).sort_by_file_name() {
                 let e = e?;
