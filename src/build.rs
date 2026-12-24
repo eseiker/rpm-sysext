@@ -387,7 +387,7 @@ fn write_image(l: &Layout, work: &Path, build: &str) -> Result<()> {
     }
     // Not the ones in the sandbox: types from modules in the layer are unknown to the kernel.
     let fc = &l.file_contexts;
-    if fc.exists() && Path::new("/sys/fs/selinux/enforce").exists() {
+    if fc.exists() && selinux() {
         // overlayfs hard-links all whiteouts to one inode, which setfiles cannot label.
         let whiteouts: Vec<_> = WalkDir::new(&l.image)
             .into_iter()

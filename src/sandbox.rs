@@ -7,7 +7,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-const NONE: Option<&str> = None;
+pub const NONE: Option<&str> = None;
 
 pub fn enter_private_mounts() -> Result<()> {
     unshare(CloneFlags::CLONE_NEWNS | CloneFlags::CLONE_NEWIPC)
@@ -98,7 +98,7 @@ pub fn base_id(image: &Image) -> Result<String> {
     Ok(crate::db::host()?.identity(image)?[..16].to_string())
 }
 
-const LABEL: &str = "security.selinux";
+pub const LABEL: &str = "security.selinux";
 
 /// Confined scriptlet domains should see the labels they expect on scratch directories.
 fn copy_label(src: &Path, dst: &Path) {
@@ -134,10 +134,11 @@ fn read_only(target: &str) -> Result<()> {
     mount(NONE, target, NONE, f | keep, NONE).with_context(|| format!("making {target} read-only"))
 }
 
-fn tmpfs(target: &str, mode: &str) -> Result<()> {
+pub fn tmpfs(target: impl AsRef<Path>, mode: &str) -> Result<()> {
+    let target = target.as_ref();
     let label = xattr::get(target, LABEL).ok().flatten();
     mount(Some("tmpfs"), target, Some("tmpfs"), MsFlags::empty(), Some(mode))
-        .with_context(|| format!("mounting tmpfs on {target}"))?;
+        .with_context(|| format!("mounting tmpfs on {}", target.display()))?;
     if let Some(l) = label {
         let _ = xattr::set(target, LABEL, &l);
     }

@@ -58,13 +58,16 @@ impl NextImage {
             Self::Composefs(p) => p,
         };
         let (meta, root) = (work.join("next.meta"), work.join("next"));
+        // <repository>/images/<id>
+        let repository = image.ancestors().nth(2).context("not in a composefs repository")?;
         fs::create_dir_all(&meta)?;
         fs::create_dir_all(&root)?;
         run(Command::new("mount").args(["-t", "erofs", "-o", "ro,loop"]).arg(image).arg(&meta))
             .context("mounting the metadata of the staged image")?;
         let options = format!(
-            "ro,metacopy=on,redirect_dir=on,lowerdir={}::{COMPOSEFS}/objects",
-            meta.display()
+            "ro,metacopy=on,redirect_dir=on,lowerdir={}::{}/objects",
+            meta.display(),
+            repository.display()
         );
         run(Command::new("mount").args(["-t", "overlay", "-o", &options, "composefs"]).arg(&root))
             .context("mounting the staged image")?;

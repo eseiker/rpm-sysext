@@ -417,9 +417,9 @@ pub fn take_over() -> Result<()> {
         fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))?;
         fs::rename(&tmp, &bin)?;
     }
-    let selinux = Path::new("/sys/fs/selinux/enforce").exists();
+    let selinux = selinux();
     if selinux {
-        run(Command::new("chcon").args(["-u", "system_u", "-t", "bin_t"]).arg(&bin))?;
+        xattr::set(&bin, sandbox::LABEL, b"system_u:object_r:bin_t:s0\0")?;
     }
     let ext = cli_extension();
     let rel = ext.join("usr/lib/extension-release.d");
@@ -430,9 +430,8 @@ pub fn take_over() -> Result<()> {
     if !exists(&l) {
         std::os::unix::fs::symlink(&bin, &l)?;
     }
-    let fc = "/etc/selinux/targeted/contexts/files/file_contexts";
-    if selinux && Path::new(fc).exists() {
-        run(Command::new("setfiles").arg("-F").arg("-r").arg(&ext).arg(fc).arg(&ext))?;
+    if selinux && Path::new(FILE_CONTEXTS).exists() {
+        run(Command::new("setfiles").args(["-F", "-r"]).arg(&ext).arg(FILE_CONTEXTS).arg(&ext))?;
     }
     let mut files = Vec::new();
     for (name, text) in UNITS {
