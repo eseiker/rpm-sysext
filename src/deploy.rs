@@ -83,13 +83,28 @@ fn point_to(id: Option<u64>) -> Result<()> {
     Ok(())
 }
 
-/// Switch to generation `id` (or to none). With `live`, also merge it now.
-pub fn switch(id: Option<u64>, live: bool) -> Result<()> {
-    if live && sandbox::usr_overlay()? {
+/// Can what is merged change right now without losing something?
+pub fn check_live() -> Result<()> {
+    if session_flag().exists() {
+        bail!(
+            "/usr is writable (`{0} usroverlay`), and what was changed there would be lost. Use \
+             --staged, or `{0} usroverlay --end` first",
+            tool()
+        );
+    }
+    if sandbox::usr_overlay()? {
         bail!(
             "a transient overlay (bootc usr-overlay) is on /usr, and merging would fail or hide it. \
              Reboot to drop it, or use --staged"
         );
+    }
+    Ok(())
+}
+
+/// Switch to generation `id` (or to none). With `live`, also merge it now.
+pub fn switch(id: Option<u64>, live: bool) -> Result<()> {
+    if live {
+        check_live()?;
     }
     let mut st = State::load()?;
     // Not necessarily the merged one, see `--staged` and image rollbacks.
@@ -182,6 +197,42 @@ fn remount_modules() {
     {
         try_run("systemctl", ["restart", service]);
     }
+}
+
+/// Exists while /usr is writable because of `usroverlay`.
+fn session_flag() -> PathBuf {
+    Path::new("/run").join(tool()).join("usroverlay")
+}
+
+/// Like `bootc usr-overlay`, which would need one overlay more than the kernel can stack.
+pub fn usroverlay(end: bool) -> Result<()> {
+    let flag = session_flag();
+    if end {
+        if !flag.exists() {
+            bail!("/usr is not writable");
+        }
+        refresh()?;
+        fs::remove_file(&flag)?;
+        println!("/usr is read-only again.");
+        return Ok(());
+    }
+    if flag.exists() || sandbox::usr_overlay()? {
+        bail!("/usr is writable already");
+    }
+    let mut mutable = Command::new("systemd-sysext");
+    if let Err(e) = run(mutable.args(["refresh", "--mutable=ephemeral"])) {
+        remount_modules();
+        refresh()?;
+        return Err(e);
+    }
+    fs::create_dir_all(flag.parent().unwrap())?;
+    fs::write(&flag, "")?;
+    println!(
+        "/usr is writable. Changes are gone after a reboot or `{} usroverlay --end`; those to \
+         /etc and /var stay.",
+        tool()
+    );
+    Ok(())
 }
 
 /// Reload, not restart: that swaps the merged tree in one step. With a restart, systemd

@@ -141,6 +141,13 @@ enum Cmd {
     },
     /// Merge a layer that was staged
     ApplyLive,
+    /// Make /usr writable on top of the layer until the next boot, to try something
+    #[command(visible_alias = "usr-overlay")]
+    Usroverlay {
+        /// Drop what was changed, now
+        #[arg(long)]
+        end: bool,
+    },
     /// Query package lists
     Db {
         #[command(subcommand)]
@@ -424,6 +431,7 @@ fn privileged(cmd: Cmd) -> Result<()> {
             Ok(())
         }
         Cmd::ApplyLive => deploy::switch(State::load()?.current, true),
+        Cmd::Usroverlay { end } => deploy::usroverlay(end),
         Cmd::Cleanup { rollback, repomd } => {
             if !rollback && !repomd {
                 bail!("nothing to do; use --rollback or --repomd");
@@ -562,6 +570,9 @@ fn transact(req: Request, tx: &Tx, mode: Mode) -> Result<()> {
 
 /// `transact` without making this what people asked for.
 fn apply(req: &Request, tx: &Tx, mode: Mode) -> Result<()> {
+    if !tx.staged && !tx.dry_run {
+        deploy::check_live()?; // before building for minutes
+    }
     let st = State::load()?;
     let current = st.current_manifest()?;
     if req.is_empty() && deploy::base(None)?.platform.is_empty() {

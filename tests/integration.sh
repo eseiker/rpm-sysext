@@ -67,6 +67,34 @@ ok 'tmux -V'
 rs apply-live
 no 'command -v tmux'
 
+step 'a writable session'
+rs usroverlay
+ok 'touch /usr/x && zsh -c true && systemctl is-active pcscd.socket'
+refused usroverlay
+refused install -y words
+rs install -y --staged words
+ok 'test -e /usr/x'
+rs usroverlay --end
+no 'test -e /usr/x || touch /usr/x'
+refused usroverlay --end
+ok 'rpm -q words && zsh -c true && systemctl is-active pcscd.socket'
+rs uninstall -y words
+
+step 'an image update waits for its layer'
+# Stands in for bootc, which cannot stage anything in a container.
+box sh -c 'mkdir -p /run/bin && printf %s "$1" >/run/bin/bootc && chmod +x /run/bin/bootc' sh '#!/bin/sh
+echo "$*" >>/run/bootc-calls
+case "$*" in
+"upgrade --help") echo "--download-only --from-downloaded" ;;
+"upgrade --download-only") mkdir -p /run/ostree && touch /run/ostree/staged-deployment ;;
+status*) echo "{\"status\":{\"staged\":{\"ostree\":{\"checksum\":\"none\",\"deploySerial\":0}}}}" ;;
+esac
+'
+ok 'systemctl stop rpm-sysext-prepare.path'
+ok '! PATH=/run/bin:$PATH rpm-sysext upgrade --bootc'
+ok 'grep -x "upgrade --download-only" /run/bootc-calls && ! grep from-downloaded /run/bootc-calls'
+ok 'rm -r /run/bin /run/bootc-calls /run/ostree/staged-deployment; systemctl start rpm-sysext-prepare.path'
+
 step 'a merge that fails leaves everything as it was'
 # Stands in for the service of psboot's kernel bundle.
 ok 'mkdir -p "/run/modules/$(uname -r)" /usr/lib/modules 2>/dev/null

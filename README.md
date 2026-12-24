@@ -68,10 +68,11 @@ and `/sys` and `/proc/sys` are read-only.
 | rpm-ostree | rpm-sysext |
 |---|---|
 | `install`, `uninstall` (`remove`) | same; changes are live at once, `--staged` waits for a reboot |
-| `upgrade` | same, for the layer; `--check` only looks. `--bootc` runs `bootc upgrade` first and builds the layer for the new image |
+| `upgrade` | same, for the layer; `--check` only looks. `--bootc` runs `bootc upgrade` first; the new image is only used once its layer is built |
 | `override remove`, `replace`, `reset` | same |
 | `rollback`, `reset`, `cleanup`, `status` | same; `rollback N` picks a generation |
 | `apply-live` | same, after `--staged` |
+| `usroverlay` | same: `/usr` is writable until the next boot, or `usroverlay --end` |
 | `db list`, `db diff` | same, between generations |
 | `refresh-md` | same (`makecache`) |
 | | `prepare` builds the layer for the staged image by hand |
@@ -189,7 +190,7 @@ pacman cannot remove and install in one transaction, so `override remove` is one
 * Packages that change existing files in `/etc` (other than users, groups and shells) do not
   get to do so; there is a note when that happens.
 * Not together with `bootc usr-overlay`: the kernel stacks at most two overlayfs levels, and
-  a composefs root already uses one.
+  a composefs root already uses one. `rpm-sysext usroverlay` does the same without another level.
 
 ## Requirements
 
