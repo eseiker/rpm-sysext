@@ -223,7 +223,6 @@ fn skip_etc(rel: &str, db: &dyn Database) -> bool {
     matches!(rel, "ld.so.cache" | ".pwd.lock" | ".updated" | "mtab" | "resolv.conf" | "machine-id")
         || (rel.ends_with('-') && MERGED.contains(&&rel[..rel.len() - 1]))
         || db.is_leftover(rel)
-        || rel.contains(crate::platform::REPO)
 }
 
 /// Split what happened to /etc into new entries (stored with the generation), added lines

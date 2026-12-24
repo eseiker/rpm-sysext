@@ -24,10 +24,14 @@ pub trait Solver {
     fn prepare(&self, _o: &Options, _base_id: &str) -> Result<()> {
         Ok(())
     }
-    /// Set up a repository for the build only: a file name that contains `name`, relative to
-    /// /etc, and its content. None if there is one with this ID already.
-    fn repo(&self, _name: &str, id: &str, _keys: &Repo) -> Result<Option<(String, String)>> {
+    /// What sets up a repository: paths below /etc for files called `name`, and their content.
+    /// None if there is one with this ID already.
+    fn repo(&self, _name: &str, id: &str, _keys: &Repo) -> Result<Vec<(String, String)>> {
         bail!("repository {id}: not supported with {}", self.program())
+    }
+    /// Called when there are more repositories than in `prepare`.
+    fn repos_added(&self, _o: &Options) -> Result<()> {
+        Ok(())
     }
     /// Options to use repositories that are off by default.
     fn with_repos(&self, _ids: &[String]) -> Vec<String> {
@@ -58,6 +62,10 @@ pub trait Solver {
     /// The command for `search`, `info`, `list`, `provides`, `repoquery` and `repolist`.
     fn query(&self, verb: &'static str) -> Option<Vec<&'static str>>;
     fn refresh_metadata(&self) -> Result<()>;
+    /// In the sandbox: can packages be downloaded at all?
+    fn online(&self) -> Result<()> {
+        self.refresh_metadata()
+    }
 }
 
 #[derive(Default)]

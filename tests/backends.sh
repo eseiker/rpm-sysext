@@ -77,6 +77,38 @@ if [[ $kind == pacman ]]; then
     ok 'mv /root/mirrorlist /etc/pacman.d/'
 fi
 
+step 'packages for the platform'
+ok 'mkdir -p /etc/sysext-packages.d'
+box sh -c 'printf %s "$1" >/etc/sysext-packages.d/test.toml' sh '
+[[set]]
+packages = ["tree"]
+optional = ["no-such-package"]
+
+[[set]]
+when = { family = "debian", version = "13" }
+repos = ["backports"]
+packages = ["libgl1-mesa-dri"]
+replace = ["mesa-*", "lib*mesa*", "libgbm1"]
+
+[repo.backports]
+URIs = "http://deb.debian.org/debian"
+Suites = "trixie-backports"
+Components = "main"
+Signed-By = "/usr/share/keyrings/debian-archive-keyring.gpg"
+Priority = 990
+'
+rs rebuild -y
+has tree
+ok "$tool status | grep 'Note: without no-such-package'"
+if [[ $kind == dpkg ]]; then
+    [[ $(box dpkg-query -W -f '${Version}' libgl1-mesa-dri) == *bpo* ]] ||
+        fail "Mesa is not from backports: $(grep -iE 'warning|error|^E: |backports|depends|without' <<<"$out")"
+    ok 'ls /usr/lib/*/dri/asahi_dri.so && ! ls /etc/apt/sources.list.d /etc/apt/preferences.d | grep platform'
+fi
+ok 'rm -r /etc/sysext-packages.d'
+rs rebuild -y
+lacks tree
+
 step 'the layer for the next image is built ahead'
 # Another image: the same files with one package less in the database.
 ok 'mkdir /var/next && unshare -m sh -c "umount -l /usr && cp -a /usr /var/next/"'

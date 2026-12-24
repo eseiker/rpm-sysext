@@ -55,14 +55,14 @@ impl Solver for Dnf {
         ["yum.repos.d/", "pki/rpm-gpg/", "dnf/", "yum/"].iter().any(|d| rel.starts_with(d))
     }
 
-    fn repo(&self, name: &str, id: &str, keys: &Repo) -> Result<Option<(String, String)>> {
+    fn repo(&self, name: &str, id: &str, keys: &Repo) -> Result<Vec<(String, String)>> {
         for e in std::fs::read_dir("/etc/yum.repos.d").into_iter().flatten() {
             let p = e?.path();
             let known = |t: String| t.lines().any(|l| l.trim() == format!("[{id}]"));
             if p.extension().is_some_and(|x| x == "repo")
                 && std::fs::read_to_string(&p).is_ok_and(known)
             {
-                return Ok(None);
+                return Ok(Vec::new());
             }
         }
         let mut text = format!("[{id}]\n");
@@ -73,7 +73,7 @@ impl Solver for Dnf {
         for (k, v) in keys {
             text += &format!("{k}={v}\n");
         }
-        Ok(Some((format!("yum.repos.d/{name}.repo"), text)))
+        Ok(vec![(format!("yum.repos.d/{name}.repo"), text)])
     }
 
     fn with_repos(&self, ids: &[String]) -> Vec<String> {
