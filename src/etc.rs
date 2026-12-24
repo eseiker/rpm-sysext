@@ -69,7 +69,7 @@ pub fn transition(
                 continue;
             }
             let tmp = p.with_file_name(format!(
-                ".{}.rpm-sysext",
+                ".{}.sysext-new",
                 p.file_name().unwrap().to_string_lossy()
             ));
             copy_node(&src.join(rel), &tmp)?;
@@ -112,15 +112,20 @@ pub fn merge_lines(gen: u64) -> Result<()> {
     Ok(())
 }
 
-/// Create missing /var entries. Existing data is never touched.
-pub fn populate_var(gen: u64) -> Result<Vec<String>> {
+/// Create missing /var entries. Existing data is never touched, and what is gone although
+/// generation `old` had it too was deleted on purpose: think of the log files of a database.
+pub fn populate_var(gen: u64, old: Option<u64>) -> Result<Vec<String>> {
+    let old = old.filter(|o| *o != gen).map(|o| gen_dir(o).join("var"));
     let src = gen_dir(gen).join("var");
     let mut created = Vec::new();
     if src.is_dir() {
         for e in WalkDir::new(&src).min_depth(1).sort_by_file_name() {
             let e = e?;
-            let dst = Path::new("/var").join(e.path().strip_prefix(&src)?);
-            if !exists(&dst) && dst.parent().is_some_and(Path::is_dir) {
+            let rel = e.path().strip_prefix(&src)?;
+            let dst = Path::new("/var").join(rel);
+            let offered =
+                !e.file_type().is_dir() && old.as_ref().is_some_and(|o| exists(&o.join(rel)));
+            if !offered && !exists(&dst) && dst.parent().is_some_and(Path::is_dir) {
                 copy_node(e.path(), &dst)?;
                 created.push(dst.to_string_lossy().into_owned());
             }

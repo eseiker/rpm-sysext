@@ -1,10 +1,21 @@
-# rpm-sysext
+# rpm-sysext, dpkg-sysext, pacman-sysext
 
 rpm-ostree style package layering for bootc hosts, built from parts that are already there:
-`dnf` resolves and installs, `systemd-sysext` merges the result.
+the distribution's package manager resolves and installs, `systemd-sysext` merges the result.
 
     sudo rpm-sysext install pcsc-lite zsh
     rpm-sysext status
+
+It is one program, which goes by the package database of the system it runs on:
+
+| Name | Packages from | Tested with |
+|---|---|---|
+| `rpm-sysext` | dnf 5 or dnf 4 | Fedora 44, AlmaLinux Kitten 10 |
+| `dpkg-sysext` | apt | Debian 13 ([DaemonCores](https://github.com/daemoncores/debian-bootc)) |
+| `pacman-sysext` | pacman | Arch Linux ([bootcrew](https://github.com/bootcrew/arch-bootc)) |
+
+What follows says `rpm-sysext`, `dnf` and `rpm`; see [Debian](#debian) and
+[Arch Linux](#arch-linux) for what is different there.
 
 ## Installing
 
@@ -17,6 +28,9 @@ On a running host, get the program once, and then let it manage itself as part o
     sudo rpm-sysext install --copr eseiker/rpm-sysext rpm-sysext
 
 From then on `rpm-sysext upgrade` and image updates also update rpm-sysext.
+
+There are no packages for Debian and Arch Linux yet. `self-install` sets the program up under
+the right name; to update it, run `self-install` of a newer one.
 
 If you build your own image, install the package there, and run `sudo rpm-sysext self-install`
 once on each host. The copy in `/var/lib/rpm-sysext/bin`, which early boot uses, follows the
@@ -65,7 +79,8 @@ and `/sys` and `/proc/sys` are read-only.
 | `search` | same, plus `info`, `list`, `provides`, `repoquery`, `repolist` from dnf |
 
 `install` takes what dnf takes: names, globs, `@groups`, file paths, `.rpm` files and URLs.
-`--enablerepo`, `--disablerepo` and `--setopt` are remembered for later rebuilds.
+`--enablerepo`, `--disablerepo` and `--setopt` are remembered for later rebuilds. So is
+`--option=OPTION`, which passes on any option of the package manager.
 
 ## COPR
 
@@ -76,6 +91,34 @@ the best matching build root is picked from what the project offers (on AlmaLinu
 `alma-kitten+epel`, `almalinux-kitten`, `centos-stream`, `epel`; on stable releases `rhel+epel`
 before `epel`, which follows CentOS Stream since version 10). `copr enable PROJECT CHROOT`
 overrides that.
+
+## Debian
+
+dpkg keeps its database in `/var/lib/dpkg`, but bootc does not touch `/var` when it updates the
+image, so after an update that one describes the image that was installed first. Layers are
+built on the database that is in the current image, and bring their own in
+`/usr/lib/sysimage/dpkg`. While there is a layer, `/var/lib/dpkg` is a link to it; the directory
+from before waits in `/var/lib/dpkg.before-sysext` and returns with `reset`.
+
+An image that deletes `/var/lib/dpkg` without moving it to `/usr/lib/sysimage/dpkg` (as
+bootcrew's Debian image does) cannot have layers: nothing knows which packages it has.
+
+Requests are what `apt-get install` takes, including `name=version` and `name/release`. Units
+that packages enable are started, like on any Debian. AppArmor profiles of new packages are
+loaded at the next boot.
+
+## Arch Linux
+
+Installing today's packages on last week's image is a partial upgrade, which Arch does not
+support for good reasons. So the packages come from the time when the image was made: from the
+sync databases that the image has, or else from that day in the
+[Arch Linux Archive](https://archive.archlinux.org/), which also has the package files that the
+mirrors have deleted since. `upgrade` therefore finds nothing new until `bootc upgrade` brings
+a new image, and then the layer moves along with it. Repositories other than `core`, `extra` and
+`multilib` have no archive and are used as they are.
+
+The pacman database has to be below `/usr` (`DBPath` in `pacman.conf`), as in bootcrew's images.
+pacman cannot remove and install in one transaction, so `override remove` is one of its own.
 
 ## Limits
 
@@ -91,18 +134,18 @@ overrides that.
 
 ## Requirements
 
-dnf 4 or dnf 5, systemd 257 or later, util-linux, and `/var` on a file system
+A package manager from the table above, systemd 257 or later, util-linux, and `/var` on a file system
 that supports overlayfs upper layers (ext4, btrfs, xfs with ftype=1).
 
 ## Status
 
 New, and tested in virtual machines and containers more than on real hosts. CI runs
 `tests/integration.sh` on AlmaLinux Kitten 10 (dnf 4) and Fedora 44 (dnf 5), on x86_64 and
-aarch64. If a layer gets in the way, `rpm-sysext reset` goes back to the plain image.
+aarch64, and the shorter `tests/backends.sh` on Debian 13 (x86_64 and aarch64) and Arch Linux
+(x86_64). dpkg and pacman are the newest part. If a layer gets in the way, `rpm-sysext reset` goes back to the plain image.
 
-The package database (`src/db.rs`) and the program that resolves dependencies (`src/solver.rs`)
-are separate on purpose, so that zypper or apt-rpm can be added next to dnf, and dpkg or pacman
-next to rpm.
+The package database (`src/db`) and the program that resolves dependencies (`src/solver`) are
+separate on purpose, so that zypper or apt-rpm can be added next to dnf.
 
 ## Building
 

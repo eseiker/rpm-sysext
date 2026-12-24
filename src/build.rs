@@ -1,7 +1,7 @@
 //! Builds a generation. Runs in a child process because it rearranges its own mounts.
 use crate::db::{self, package_name, Database, Pkgs};
 use crate::next::NextImage;
-use crate::sandbox::{self, Layout};
+use crate::sandbox::{self, Image, Layout};
 use crate::solver::{self, Options, Solver};
 use crate::state::*;
 use crate::util::*;
@@ -33,11 +33,14 @@ pub fn main(work: &Path) -> Result<()> {
     sandbox::enter_private_mounts()?;
     sandbox::reveal_base()?;
     sandbox::assert_usr_locked()?;
-    let next = job.next.as_ref().map(|n| n.mount(work)).transpose()?;
+    let image = match &job.next {
+        Some(n) => Image::unpacked(n.mount(work)?),
+        None => Image::booted(&work.join("booted"))?,
+    };
+    let base_id = sandbox::base_id(&image)?;
     let (db, solver) = (db::host()?, solver::host()?);
-    let l = sandbox::setup(work, solver.caches(), next.as_deref())?;
-    // Nothing has touched the database yet, so this is the one in the image.
-    let base_id = sandbox::base_id()?;
+    let l = sandbox::setup(work, solver.caches(), &image)?;
+    db.stage(&image, &l)?;
 
     if let Some(prev) = &job.previous {
         forget_previous_etc(prev, solver)?;
@@ -50,6 +53,8 @@ pub fn main(work: &Path) -> Result<()> {
         cache_only: job.cache_only,
         extra: r.solver_options.clone(),
     };
+    fs::create_dir_all(solver::CONFIG)?;
+    solver.prepare(&o, &image, &base_id).context("setting up the package manager")?;
     // An image update may have dropped the package on its own.
     let remove: Vec<_> = r.override_remove.iter().filter(|p| db.provides(p)).cloned().collect();
     let (files, names): (Vec<_>, Vec<_>) =
@@ -60,7 +65,8 @@ pub fn main(work: &Path) -> Result<()> {
     };
     let specs = |v: Vec<(String, String)>| v.into_iter().map(|(_, spec)| spec).collect::<Vec<_>>();
     let packages = r.packages.iter().map(|p| (p.clone(), p.clone()));
-    let local = r.local.iter().map(|(name, f)| (name.clone(), format!("{ROOT}/local/{f}")));
+    let local =
+        r.local.iter().map(|(name, f)| (name.clone(), format!("/var/lib/{}/local/{f}", tool())));
     let (there, mut missing) = split(packages.chain(local).collect());
 
     // What the image ships and nobody asked to change stays as it is.
@@ -290,15 +296,9 @@ fn collect_etc(l: &Layout, m: &mut Manifest, db: &dyn Database, solver: &dyn Sol
 fn collect_var(l: &Layout, private: &[&str]) -> Result<()> {
     let out = l.work.join("var.new");
     fs::create_dir_all(&out)?;
-    let skip = [
-        "cache/ldconfig",
-        "lib/rpm-sysext",
-        "lib/systemd/catalog",
-        "tmp",
-        "roothome",
-        "run",
-        "lock",
-    ];
+    let own = format!("lib/{}", tool());
+    let skip =
+        ["cache/ldconfig", own.as_str(), "lib/systemd/catalog", "tmp", "roothome", "run", "lock"];
     let mut it = WalkDir::new(&l.var).min_depth(1).sort_by_file_name().into_iter();
     while let Some(e) = it.next() {
         let e = e?;
@@ -336,14 +336,16 @@ fn write_image(l: &Layout, work: &Path, build: &str) -> Result<()> {
         "aarch64" => "arm64",
         o => o,
     };
+    // Rolling distributions may not have one.
+    let version = os_release("VERSION_ID").map(|v| format!("VERSION_ID={v}\n")).unwrap_or_default();
     // Matching against the exact image is done by `boot-select`; this is the second line of
     // defence for major version bumps.
     fs::write(
-        rel.join(format!("extension-release.{EXT}")),
+        rel.join(format!("extension-release.{}", tool())),
         format!(
-            "ID={}\nVERSION_ID={}\nARCHITECTURE={arch}\nEXTENSION_RELOAD_MANAGER=1\nRPM_SYSEXT_BUILD={build}\n",
+            "ID={}\n{version}ARCHITECTURE={arch}\nEXTENSION_RELOAD_MANAGER=1\n{}{build}\n",
             os_release("ID").context("no ID in os-release")?,
-            os_release("VERSION_ID").unwrap_or_default(),
+            build_key(),
         ),
     )?;
     let opt = l.image.join("opt");

@@ -1,73 +1,13 @@
-//! The program that resolves dependencies, downloads packages and runs the transaction. Several
-//! of these can sit on top of one kind of package database, see `db`.
+use super::{transaction, Options, Solver};
 use crate::db::{self, package_name, Pkgs};
 use crate::util::*;
-use anyhow::{anyhow, bail, Result};
+use anyhow::{bail, Result};
 use std::path::Path;
 use std::process::Command;
 
-pub trait Solver {
-    fn program(&self) -> &'static str;
-    /// Cache directories below /var that are worth keeping between builds.
-    fn caches(&self) -> &'static [&'static str];
-    /// Paths in /var that belong to the program and not to a package.
-    fn private_var(&self) -> &'static [&'static str];
-    /// Is this path in /etc a repository definition or a key for one?
-    fn is_repo_config(&self, rel: &str) -> bool;
-
-    fn remove(&self, o: &Options, specs: &[String]) -> Result<()>;
-    /// Move installed packages to the repository version.
-    fn update(&self, o: &Options, names: &[String]) -> Result<()>;
-    /// Replace installed packages with these files, even with older versions.
-    fn replace(&self, o: &Options, files: &[String]) -> Result<()>;
-    /// Add packages without touching the ones in `locked`.
-    fn install(&self, o: &Options, specs: &[String], locked: &Pkgs) -> Result<()>;
-    /// `remove` and `install` in one transaction. False, with nothing done, if that is not
-    /// possible. `gone` has to name everything that goes, including dependents.
-    fn swap(&self, o: &Options, gone: &[String], specs: &[String], locked: &Pkgs) -> Result<bool>;
-    fn refresh_metadata(&self) -> Result<()>;
-}
-
-#[derive(Default)]
-pub struct Options {
-    /// Check for new metadata even if the cached one has not expired.
-    pub refresh: bool,
-    pub cache_only: bool,
-    /// Passed through from the user.
-    pub extra: Vec<String>,
-}
-
-pub fn host() -> Result<&'static dyn Solver> {
-    let has = |p: &str| Path::new("/usr/bin").join(p).exists();
-    if has("dnf5") {
-        return Ok(&Dnf { program: "dnf5" });
-    }
-    if has("dnf") {
-        return Ok(&Dnf { program: "dnf" });
-    }
-    bail!("no supported package manager (dnf5 or dnf) in the base image")
-}
-
-/// Run a package manager inside the build sandbox.
-fn transaction(cmd: &[&str], options: &[String], args: &[String]) -> Result<()> {
-    // Own pid namespace: scriptlets cannot see or signal host processes, and with /run
-    // hidden they cannot talk to the host's systemd either.
-    const EXEC: &str =
-        "mount --bind /proc/sys /proc/sys && mount -o remount,bind,ro /proc/sys && exec \"$@\"";
-    run(Command::new("unshare")
-        .args(["--pid", "--fork", "--kill-child", "--mount-proc"])
-        .args(["/bin/sh", "-c", EXEC, "sh"])
-        .args(cmd)
-        .args(options)
-        .args(args)
-        .env("SYSTEMD_OFFLINE", "1")
-        .env("HOME", "/root"))
-    .map_err(|_| anyhow!("`{} {}` failed", cmd.join(" "), args.join(" ")))
-}
-
 /// dnf 4 and dnf 5 agree on everything we need.
-struct Dnf {
-    program: &'static str,
+pub struct Dnf {
+    pub program: &'static str,
 }
 
 impl Dnf {
@@ -163,7 +103,7 @@ impl Solver for Dnf {
             bail!("dnf did not remove {k}");
         }
         for s in specs {
-            let there = match s.ends_with(db.suffix()) && Path::new(s).exists() {
+            let there = match db.is_package_file(s) && Path::new(s).exists() {
                 true => db.provides(&db.identify(Path::new(s))?.0),
                 false => db.provides(s),
             };
@@ -172,6 +112,10 @@ impl Solver for Dnf {
             }
         }
         Ok(true)
+    }
+
+    fn query(&self, verb: &'static str) -> Option<Vec<&'static str>> {
+        Some(vec![self.program, verb])
     }
 
     fn refresh_metadata(&self) -> Result<()> {

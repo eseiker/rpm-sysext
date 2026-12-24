@@ -6,14 +6,19 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
-pub const ROOT: &str = "/var/lib/rpm-sysext";
+/// The name of this program here, after the package database: `rpm-sysext`, `pacman-sysext` or
+/// `dpkg-sysext`. Also the name of the merged extension, which systemd derives from the link.
+pub fn tool() -> &'static str {
+    static TOOL: OnceLock<&str> = OnceLock::new();
+    TOOL.get_or_init(|| crate::db::host().map_or("rpm-sysext", |d| d.tool()))
+}
+
 pub const EXTENSIONS: &str = "/var/lib/extensions";
-/// Name of the merged extension; systemd derives it from the link name.
-pub const EXT: &str = "rpm-sysext";
 
 pub fn root(p: &str) -> PathBuf {
-    Path::new(ROOT).join(p)
+    Path::new("/var/lib").join(tool()).join(p)
 }
 
 /// What the user asked for. This is the only input of a build besides the base image.
@@ -103,7 +108,9 @@ pub struct Prepared {
 
 /// Records in /etc itself which generation it matches. Every bootc deployment has its own
 /// /etc, so after an image rollback this differs from what `State` in the shared /var says.
-const ETC_MARK: &str = "/etc/rpm-sysext/generation";
+fn etc_mark() -> PathBuf {
+    Path::new("/etc").join(tool()).join("generation")
+}
 
 impl State {
     pub fn load() -> Result<Self> {
@@ -117,18 +124,18 @@ impl State {
     }
     /// The generation whose files are in /etc.
     pub fn etc_manifest(&self) -> Result<Option<Manifest>> {
-        let Ok(build) = fs::read_to_string(ETC_MARK) else { return self.current_manifest() };
+        let Ok(build) = fs::read_to_string(etc_mark()) else { return self.current_manifest() };
         Ok(generations()?.into_iter().find(|m| m.build == build.trim()))
     }
 }
 
 pub fn mark_etc(m: Option<&Manifest>) -> Result<()> {
-    let p = Path::new(ETC_MARK);
+    let p = etc_mark();
     let dir = p.parent().unwrap();
     if let Some(m) = m {
         fs::create_dir_all(dir)?;
-        fs::write(p, format!("{}\n", m.build))?;
-        crate::util::restorecon(&[dir.to_string_lossy().into(), ETC_MARK.into()]);
+        fs::write(&p, format!("{}\n", m.build))?;
+        crate::util::restorecon(&[dir.to_string_lossy().into(), p.to_string_lossy().into()]);
     } else if dir.exists() {
         fs::remove_dir_all(dir)?;
     }
@@ -169,11 +176,16 @@ pub fn generations() -> Result<Vec<Manifest>> {
     Ok(out)
 }
 
+/// The line in the extension-release file that tells which build a merged layer is.
+pub fn build_key() -> String {
+    format!("{}_BUILD=", tool().to_uppercase().replace('-', "_"))
+}
+
 /// The generation merged right now, which differs from the current one after `--staged`.
 pub fn merged_generation() -> Result<Option<Manifest>> {
-    let rel = format!("/usr/lib/extension-release.d/extension-release.{EXT}");
+    let rel = format!("/usr/lib/extension-release.d/extension-release.{}", tool());
     let Ok(text) = fs::read_to_string(rel) else { return Ok(None) };
-    let build = text.lines().find_map(|l| l.strip_prefix("RPM_SYSEXT_BUILD="));
+    let build = text.lines().find_map(|l| l.strip_prefix(&build_key()));
     Ok(generations()?.into_iter().find(|m| Some(m.build.as_str()) == build))
 }
 
@@ -197,12 +209,12 @@ pub fn write_json<T: Serialize>(p: &Path, v: &T) -> Result<()> {
 }
 
 pub fn lock() -> Result<Flock<fs::File>> {
-    fs::create_dir_all(ROOT)?;
+    fs::create_dir_all(root(""))?;
     let f = fs::File::create(root("lock"))?;
     let f = match Flock::lock(f, FlockArg::LockExclusiveNonblock) {
         Ok(l) => return Ok(l),
         Err((f, _)) => f,
     };
-    eprintln!("Waiting for another rpm-sysext transaction to finish...");
+    eprintln!("Waiting for another {} transaction to finish...", tool());
     Flock::lock(f, FlockArg::LockExclusive).map_err(|(_, e)| e).context("locking")
 }

@@ -1,47 +1,13 @@
-//! The database of installed packages. It decides what the base image is, what a layer adds to
-//! it and which package a file is from. The program that resolves dependencies and downloads
-//! packages is a separate choice, see `solver`.
+//! Fedora and Enterprise Linux.
+use super::{Database, Pkgs};
+use crate::sandbox::Image;
 use crate::util::*;
 use anyhow::{bail, Context, Result};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// `name.arch` -> version
-pub type Pkgs = BTreeMap<String, String>;
-
-pub trait Database {
-    /// The database file below /usr. Its content identifies the base image.
-    fn file(&self) -> Result<PathBuf>;
-    fn installed(&self) -> Result<Pkgs>;
-    /// Does an installed package satisfy this request? Patterns are left to the solver.
-    fn provides(&self, spec: &str) -> bool;
-    /// The names of the installed packages behind these requests and of all that need them.
-    fn with_dependents(&self, specs: &[String]) -> Result<BTreeSet<String>>;
-    /// The package, with version, that a file is from.
-    fn owner(&self, path: &Path) -> Result<Option<String>>;
-    /// File name suffix of packages.
-    fn suffix(&self) -> &'static str;
-    /// (name, canonical file name) of a package file.
-    fn identify(&self, file: &Path) -> Result<(String, String)>;
-    /// Copies of configuration files that upgrades leave behind.
-    fn is_leftover(&self, name: &str) -> bool;
-    /// Paths in /var that belong to the package manager and not to a package.
-    fn private_var(&self) -> &'static [&'static str];
-}
-
-pub fn host() -> Result<&'static dyn Database> {
-    if Path::new("/usr/bin/rpm").exists() {
-        return Ok(&Rpm);
-    }
-    bail!("no supported package database (rpm) in the base image")
-}
-
-pub fn package_name(key: &str) -> &str {
-    key.rsplit_once('.').map_or(key, |(n, _)| n)
-}
-
-struct Rpm;
+pub struct Rpm;
 
 /// The names of the installed packages in the output of a failed `rpm -e --test`:
 /// `x >= 1 is needed by (installed) name-epoch:version-release.arch`
@@ -51,13 +17,26 @@ fn needed_by(text: &str) -> impl Iterator<Item = &str> {
         .filter_map(|(_, nevra)| nevra.trim().rsplitn(3, '-').nth(2))
 }
 
-impl Database for Rpm {
-    fn file(&self) -> Result<PathBuf> {
-        ["/usr/lib/sysimage/rpm", "/usr/share/rpm"]
+impl Rpm {
+    fn file(root: &Path) -> Option<PathBuf> {
+        ["usr/lib/sysimage/rpm", "usr/share/rpm"]
             .iter()
-            .map(|d| Path::new(d).join("rpmdb.sqlite"))
+            .map(|d| root.join(d).join("rpmdb.sqlite"))
             .find(|p| p.exists())
-            .context("no rpm database found in /usr")
+    }
+}
+
+impl Database for Rpm {
+    fn tool(&self) -> &'static str {
+        "rpm-sysext"
+    }
+
+    fn found(&self) -> bool {
+        Self::file(Path::new("/")).is_some()
+    }
+
+    fn identity(&self, image: &Image) -> Result<String> {
+        sha256(&Self::file(&image.root).context("no rpm database found in /usr")?)
     }
 
     fn installed(&self) -> Result<Pkgs> {
@@ -121,8 +100,8 @@ impl Database for Rpm {
         Ok(first.filter(|_| o.status.success()))
     }
 
-    fn suffix(&self) -> &'static str {
-        ".rpm"
+    fn is_package_file(&self, path: &str) -> bool {
+        path.ends_with(".rpm")
     }
 
     fn identify(&self, file: &Path) -> Result<(String, String)> {

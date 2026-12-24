@@ -1,0 +1,12 @@
+[Unit]
+Description=Start enabled units provided by the @TOOL@ layer
+After=basic.target systemd-sysext.service @TOOL@-select.service
+ConditionPathExists=/var/lib/@TOOL@/bin/@TOOL@
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/var/lib/@TOOL@/bin/@TOOL@ internal boot-units
+
+[Install]
+WantedBy=multi-user.target

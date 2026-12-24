@@ -1,0 +1,91 @@
+//! The program that resolves dependencies, downloads packages and runs the transaction. Several
+//! of these can sit on top of one kind of package database, see `db`.
+use crate::db::Pkgs;
+use crate::sandbox::Image;
+use crate::util::*;
+use anyhow::{anyhow, bail, Result};
+use std::path::Path;
+use std::process::Command;
+
+mod apt;
+mod dnf;
+mod pacman;
+
+pub trait Solver {
+    fn program(&self) -> &'static str;
+    /// Cache directories below /var that are worth keeping between builds.
+    fn caches(&self) -> &'static [&'static str];
+    /// Paths in /var that belong to the program and not to a package.
+    fn private_var(&self) -> &'static [&'static str];
+    /// Is this path in /etc a repository definition or a key for one?
+    fn is_repo_config(&self, rel: &str) -> bool;
+
+    /// Called in the sandbox before anything else.
+    fn prepare(&self, _o: &Options, _image: &Image, _base_id: &str) -> Result<()> {
+        Ok(())
+    }
+    fn remove(&self, o: &Options, specs: &[String]) -> Result<()>;
+    /// Move installed packages to the repository version.
+    fn update(&self, o: &Options, names: &[String]) -> Result<()>;
+    /// Replace installed packages with these files, even with older versions.
+    fn replace(&self, o: &Options, files: &[String]) -> Result<()>;
+    /// Add packages without touching the ones in `locked`.
+    fn install(&self, o: &Options, specs: &[String], locked: &Pkgs) -> Result<()>;
+    /// `remove` and `install` in one transaction. False, with nothing done, if that is not
+    /// possible. `gone` has to name everything that goes, including dependents.
+    fn swap(
+        &self,
+        _o: &Options,
+        _gone: &[String],
+        _specs: &[String],
+        _locked: &Pkgs,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+    /// The command for `search`, `info`, `list`, `provides`, `repoquery` and `repolist`.
+    fn query(&self, verb: &'static str) -> Option<Vec<&'static str>>;
+    fn refresh_metadata(&self) -> Result<()>;
+}
+
+#[derive(Default)]
+pub struct Options {
+    /// Check for new metadata even if the cached one has not expired.
+    pub refresh: bool,
+    pub cache_only: bool,
+    /// Passed through from the user.
+    pub extra: Vec<String>,
+}
+
+pub fn host() -> Result<&'static dyn Solver> {
+    let has = |p: &str| Path::new("/usr/bin").join(p).exists();
+    match crate::db::host()?.tool() {
+        "rpm-sysext" if has("dnf5") => Ok(&dnf::Dnf { program: "dnf5" }),
+        "rpm-sysext" if has("dnf") => Ok(&dnf::Dnf { program: "dnf" }),
+        "pacman-sysext" => Ok(&pacman::Pacman),
+        "dpkg-sysext" if has("apt-get") => Ok(&apt::Apt),
+        "dpkg-sysext" => bail!("no supported package manager (apt-get) in the base image"),
+        _ => bail!("no supported package manager (dnf5 or dnf) in the base image"),
+    }
+}
+
+/// Run a package manager inside the build sandbox.
+/// Settings that the build makes up for the package manager. In the sandbox only.
+pub const CONFIG: &str = "/run/sysext-solver";
+
+fn transaction(cmd: &[&str], options: &[String], args: &[String]) -> Result<()> {
+    // Own pid namespace: scriptlets cannot see or signal host processes, and with /run
+    // hidden they cannot talk to the host's systemd either.
+    const EXEC: &str =
+        "mount --bind /proc/sys /proc/sys && mount -o remount,bind,ro /proc/sys && exec \"$@\"";
+    run(Command::new("unshare")
+        .args(["--pid", "--fork", "--kill-child", "--mount-proc"])
+        .args(["/bin/sh", "-c", EXEC, "sh"])
+        .args(cmd)
+        .args(options)
+        .args(args)
+        .env("SYSTEMD_OFFLINE", "1")
+        .env("DEBIAN_FRONTEND", "noninteractive")
+        .env("APT_CONFIG", format!("{CONFIG}/apt.conf"))
+        .env("HOME", "/root"))
+    .map_err(|_| anyhow!("`{} {}` failed", cmd.join(" "), args.join(" ")))
+}

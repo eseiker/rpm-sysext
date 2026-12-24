@@ -1,16 +1,16 @@
 [Unit]
-Description=Select the rpm-sysext layer matching the booted image
+Description=Select the @TOOL@ layer matching the booted image
 DefaultDependencies=no
 After=local-fs.target
 Before=systemd-sysext.service sysinit.target
 Conflicts=shutdown.target
 Before=shutdown.target
-ConditionPathExists=/var/lib/rpm-sysext/bin/rpm-sysext
+ConditionPathExists=/var/lib/@TOOL@/bin/@TOOL@
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/var/lib/rpm-sysext/bin/rpm-sysext internal boot-select
+ExecStart=/var/lib/@TOOL@/bin/@TOOL@ internal boot-select
 
 [Install]
 WantedBy=sysinit.target

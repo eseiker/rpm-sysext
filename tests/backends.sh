@@ -1,0 +1,125 @@
+#!/usr/bin/env bash
+# What tests/integration.sh does for rpm, in short for the other package managers.
+#
+#   sudo tests/backends.sh pacman|dpkg IMAGE BINARY
+set -euo pipefail
+
+kind=$1 image=$2 binary=$3 tool=$1-sysext
+# shellcheck source=tests/lib.sh
+. "$(dirname "$0")/lib.sh"
+
+case $kind in
+pacman)
+    pcsc=pcsclite base=dosfstools conf=/etc/nanorc with_conf=nano
+    has() { ok "pacman -Q $1"; }
+    lacks() { no "pacman -Q $1"; }
+    ;;
+dpkg)
+    pcsc=pcscd base=nano conf=/etc/zsh/zlogin with_conf=zsh
+    has() { ok "dpkg-query -W -f '\${db:Status-Abbrev}' $1 | grep '^ii'"; }
+    lacks() { no "dpkg-query -W -f '\${db:Status-Abbrev}' $1 | grep '^ii'"; }
+    ;;
+esac
+
+box sh -c '. /etc/os-release; echo "$PRETTY_NAME, $(uname -m), $(systemctl --version | head -n 1)"'
+no 'touch /usr/x'
+
+step 'install'
+out=$(box /run-me self-install 2>&1) || fail "self-install: $out"
+before=$(etc)
+ok "$tool --help | grep 'Usage: $tool'"
+rs install -y --dry-run zsh
+no 'command -v zsh'
+rs install -y zsh "$pcsc" "$with_conf"
+ok 'zsh -c true'
+has zsh
+has "$pcsc"
+has "$base"
+# Debian enables what it installs, Arch leaves that to the user.
+if [[ $kind == pacman ]]; then ok 'systemctl enable --now pcscd.socket'; fi
+ok 'systemctl is-active pcscd.socket'
+refused install -y no-such-package
+refused install -y --copr a/b c
+
+step 'swap, edited and deleted configuration'
+rs install -y tmux
+ok 'tmux -V && systemctl is-active pcscd.socket'
+ok "echo '# mine' >>$conf"
+rs rebuild -y
+ok "grep mine $conf"
+ok "rm $conf"
+rs rebuild -y
+no "test -e $conf"
+
+step 'override and rollback'
+rs override remove -y "$base"
+lacks "$base"
+has tmux
+rs rollback
+has "$base"
+
+step 'staged'
+rs uninstall -y --staged tmux
+ok 'tmux -V'
+rs apply-live
+no 'command -v tmux'
+
+step 'without a network'
+rs rebuild -y -C
+ok 'zsh -c true'
+
+if [[ $kind == pacman ]]; then
+    step 'packages that the mirrors no longer have'
+    ok 'mv /etc/pacman.d/mirrorlist /root/ && echo "Server = https://geo.mirror.pkgbuild.com/gone/\$repo/os/\$arch" >/etc/pacman.d/mirrorlist'
+    rs install -y tree
+    has tree
+    rs uninstall -y tree
+    ok 'mv /root/mirrorlist /etc/pacman.d/'
+fi
+
+step 'the layer for the next image is built ahead'
+# Another image: the same files with one package less in the database.
+ok 'mkdir /var/next && unshare -m sh -c "umount -l /usr && cp -a /usr /var/next/"'
+case $kind in
+pacman) ok "rm -r /var/next/usr/lib/sysimage/lib/pacman/local/$base-[0-9]*" ;;
+dpkg)
+    # The way ostree has the /var of an image.
+    db=/var/next/usr/share/factory/var/lib/dpkg
+    ok "mkdir -p ${db%/*} && cp -a /var/lib/dpkg.before-sysext $db &&
+        awk -v RS= -v ORS='\n\n' '!/^Package: $base\n/' $db/status >/tmp/s && cp /tmp/s $db/status"
+    ;;
+esac
+rs install -y tmux
+old=$(box cat "/etc/$tool/generation")
+rs prepare --root /var/next
+has "$base"
+[[ $(box cat "/etc/$tool/generation") == "$old" ]] || fail 'prepare changed the running system'
+complete() {
+    no "test -e /run/$tool/stale"
+    ok 'zsh -c true && tmux -V && systemctl is-active pcscd.socket'
+    has tmux
+}
+boot /var/next
+complete
+lacks "$base"
+[[ $(box cat "/etc/$tool/generation") != "$old" ]] || fail 'the prepared layer was not used'
+boot
+complete
+has "$base"
+[[ $(box cat "/etc/$tool/generation") == "$old" ]] || fail 'the old layer was not used again'
+ok 'rm -rf /var/next'
+
+step 'reset leaves /etc as it was'
+rs reset -y
+no 'command -v zsh'
+has "$base"
+lacks zsh
+left=$(diff <(echo "$before") <(etc) | grep '^[<>]' |
+    grep -vE '/etc/(passwd|group|g?shadow|sub[ug]id|shells|pacman.d/gnupg/.*)-? ' || true)
+[[ -z $left ]] || fail "left in /etc: $left"
+
+step 'self-uninstall'
+rs self-uninstall -y
+ok "test ! -e /var/lib/$tool && ! ls /etc/systemd/system | grep $tool"
+if [[ $kind == dpkg ]]; then ok 'test -d /var/lib/dpkg -a ! -L /var/lib/dpkg -a ! -e /var/lib/dpkg.before-sysext'; fi
+printf '\nAll good.\n'

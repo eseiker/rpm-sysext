@@ -1,5 +1,5 @@
 [Unit]
-Description=Build the rpm-sysext layer for the staged image
+Description=Build the @TOOL@ layer for the staged image
 Wants=network-online.target
 After=network-online.target
 
@@ -7,4 +7,4 @@ After=network-online.target
 Type=oneshot
 Nice=10
 IOSchedulingClass=idle
-ExecStart=/var/lib/rpm-sysext/bin/rpm-sysext prepare
+ExecStart=/var/lib/@TOOL@/bin/@TOOL@ prepare

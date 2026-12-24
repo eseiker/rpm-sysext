@@ -1,6 +1,0 @@
-[Unit]
-Description=Rebuild the rpm-sysext layer for the booted image
-
-[Service]
-Type=oneshot
-ExecStart=/var/lib/rpm-sysext/bin/rpm-sysext internal rebuild-if-stale

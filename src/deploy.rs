@@ -1,5 +1,6 @@
 //! Making a generation current: /etc transition, merging, and nudging running services.
 use crate::next::NextImage;
+use crate::sandbox::Image;
 use crate::state::*;
 use crate::util::*;
 use crate::{etc, sandbox};
@@ -7,16 +8,20 @@ use anyhow::{bail, Context, Result};
 use std::collections::BTreeSet;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const BOOT_FLAG: &str = "/run/rpm-sysext/stale";
+fn boot_flag() -> PathBuf {
+    Path::new("/run").join(tool()).join("stale")
+}
 
 /// This program, even after its file has been replaced by an update.
 pub const SELF: &str = "/proc/self/exe";
 
 /// The copy that the package brings along, in the layer or in the base image.
-const PACKAGED: &str = "/usr/libexec/rpm-sysext";
+fn packaged() -> PathBuf {
+    Path::new("/usr/libexec").join(tool())
+}
 
 /// Ask a child in its own mount namespace, since an extension may be merged right now.
 pub fn base_id(next: Option<&NextImage>) -> Result<String> {
@@ -26,15 +31,19 @@ pub fn base_id(next: Option<&NextImage>) -> Result<String> {
 
 pub fn print_base_id(next: &str) -> Result<()> {
     sandbox::enter_private_mounts()?;
-    match serde_json::from_str::<Option<NextImage>>(next)? {
-        None => sandbox::reveal_base()?,
+    let image = match serde_json::from_str::<Option<NextImage>>(next)? {
+        None => {
+            sandbox::reveal_base()?;
+            // Not in /var, which this must work without in early boot.
+            Image::booted(&Path::new("/run").join(tool()).join("booted"))?
+        }
         Some(n) => {
             let work = root("work");
             fs::create_dir_all(&work)?;
-            sandbox::use_usr_of(&n.mount(&work)?)?;
+            Image::unpacked(n.mount(&work)?)
         }
-    }
-    println!("{}", sandbox::base_id()?);
+    };
+    println!("{}", sandbox::base_id(&image)?);
     Ok(())
 }
 
@@ -42,7 +51,7 @@ pub fn print_base_id(next: &str) -> Result<()> {
 fn point_to(id: Option<u64>) -> Result<()> {
     let dir = Path::new(EXTENSIONS);
     fs::create_dir_all(dir)?;
-    let (image, tree) = (dir.join(format!("{EXT}.raw")), dir.join(EXT));
+    let (image, tree) = (dir.join(format!("{}.raw", tool())), dir.join(tool()));
     let target = id.map(layer);
     let link = match &target {
         Some(t) if t.extension().is_some() => Some(&image),
@@ -55,7 +64,7 @@ fn point_to(id: Option<u64>) -> Result<()> {
         }
     }
     if let (Some(link), Some(target)) = (link, target) {
-        let tmp = dir.join(format!(".{EXT}.new"));
+        let tmp = dir.join(format!(".{}.new", tool()));
         let _ = fs::remove_file(&tmp);
         std::os::unix::fs::symlink(target, &tmp)?;
         fs::rename(&tmp, link)?;
@@ -87,7 +96,7 @@ pub fn switch(id: Option<u64>, live: bool) -> Result<()> {
     let mut created = etc::transition(Path::new("/etc"), old.as_ref(), new.as_ref())?;
     if let Some(m) = &new {
         etc::merge_lines(m.id)?;
-        created.extend(etc::populate_var(m.id)?);
+        created.extend(etc::populate_var(m.id, old.as_ref().map(|o| o.id))?);
     }
     restorecon(&created);
     mark_etc(new.as_ref())?;
@@ -101,7 +110,7 @@ pub fn switch(id: Option<u64>, live: bool) -> Result<()> {
         merge_now(merged.as_ref(), new.as_ref())?;
         follow_package();
     }
-    let _ = fs::remove_file(BOOT_FLAG);
+    let _ = fs::remove_file(boot_flag());
     Ok(())
 }
 
@@ -114,6 +123,7 @@ fn refresh() -> Result<()> {
 
 fn merge_now(old: Option<&Manifest>, new: Option<&Manifest>) -> Result<()> {
     refresh()?;
+    crate::db::host()?.expose(new.is_some())?;
     try_run("systemctl", ["daemon-reload"]);
     try_run("ldconfig", ["-X"]);
     let differs = |f: fn(&Manifest) -> &std::collections::BTreeMap<String, String>| {
@@ -209,7 +219,7 @@ fn start_units(m: &Manifest) -> Result<()> {
 /// After an image update or rollback this may be another generation, or none.
 pub fn boot_select() -> Result<()> {
     let st = State::load()?;
-    let base = sandbox::base_id()?;
+    let base = base_id(None)?;
     let request = Request::load()?;
     let mut gens = generations()?;
     gens.retain(|m| m.base_id == base);
@@ -235,10 +245,11 @@ pub fn boot_select() -> Result<()> {
         eprintln!("updating /etc failed: {e:#}");
         point_to(id)?;
     }
+    crate::db::host()?.expose(id.is_some())?;
     // Last, because `switch` clears it.
     if exact.is_none() && !request.is_empty() {
-        fs::create_dir_all("/run/rpm-sysext")?;
-        fs::write(BOOT_FLAG, "")?;
+        fs::create_dir_all(boot_flag().parent().unwrap())?;
+        fs::write(boot_flag(), "")?;
         println!("no layer with the requested packages for base image {base}; building one later");
     }
     Ok(())
@@ -255,27 +266,27 @@ pub fn boot_units() -> Result<()> {
     }
     follow_package();
     if is_stale() {
-        try_run("systemctl", ["start", "--no-block", "rpm-sysext-rebuild.service"]);
+        try_run("systemctl", ["start".into(), "--no-block".into(), unit("rebuild.service")]);
     }
     Ok(())
 }
 
 pub fn is_stale() -> bool {
-    Path::new(BOOT_FLAG).exists()
+    boot_flag().exists()
 }
 
 /// Early boot needs this program before any layer is merged, so it runs from /var. When the
 /// packaged copy is newer, have it take over. Failing to do so is not worth failing for.
 pub fn follow_package() {
-    let bin = root("bin/rpm-sysext");
-    let (Ok(new), Ok(old)) = (fs::read(PACKAGED), fs::read(&bin)) else { return };
-    let Ok(text) = output(Command::new(PACKAGED).arg("--version")) else { return };
+    let bin = root("bin").join(tool());
+    let (Ok(new), Ok(old)) = (fs::read(packaged()), fs::read(&bin)) else { return };
+    let Ok(text) = output(Command::new(packaged()).arg("--version")) else { return };
     let version = text.trim().rsplit(' ').next().unwrap_or_default();
     if new == old || !at_least(version, env!("CARGO_PKG_VERSION")) {
         return;
     }
-    println!("Updating rpm-sysext itself to the packaged {version}.");
-    try_run(PACKAGED, ["internal", "take-over"]);
+    println!("Updating {} itself to the packaged {version}.", tool());
+    try_run(&packaged().to_string_lossy(), ["internal", "take-over"]);
 }
 
 /// Older packages stay out: they come back with old generations and base images.
@@ -287,19 +298,19 @@ fn at_least(version: &str, than: &str) -> bool {
 /// Install this binary where early boot can run it, and put it on PATH through a tiny
 /// extension of its own that does not depend on the base image version.
 pub fn self_install() -> Result<()> {
-    if fs::File::create("/etc/.rpm-sysext-probe").is_err() {
+    if fs::File::create("/etc/.sysext-probe").is_err() {
         bail!("/etc is not writable");
     }
-    fs::remove_file("/etc/.rpm-sysext-probe")?;
+    fs::remove_file("/etc/.sysext-probe")?;
     take_over()?;
     refresh()?;
-    println!("Installed. `rpm-sysext` is now on PATH and layers are restored at boot.");
+    println!("Installed. `{}` is now on PATH and layers are restored at boot.", tool());
     Ok(())
 }
 
 /// Everything `self_install` does except merging the extension.
 pub fn take_over() -> Result<()> {
-    let bin = root("bin/rpm-sysext");
+    let bin = root("bin").join(tool());
     fs::create_dir_all(bin.parent().unwrap())?;
     let me = std::env::current_exe()?;
     if me != bin {
@@ -312,12 +323,12 @@ pub fn take_over() -> Result<()> {
     if selinux {
         run(Command::new("chcon").args(["-u", "system_u", "-t", "bin_t"]).arg(&bin))?;
     }
-    let ext = Path::new(EXTENSIONS).join("rpm-sysext-cli");
+    let ext = cli_extension();
     let rel = ext.join("usr/lib/extension-release.d");
     fs::create_dir_all(&rel)?;
     fs::create_dir_all(ext.join("usr/bin"))?;
-    fs::write(rel.join("extension-release.rpm-sysext-cli"), "ID=_any\n")?;
-    let l = ext.join("usr/bin/rpm-sysext");
+    fs::write(rel.join(format!("extension-release.{}-cli", tool())), "ID=_any\n")?;
+    let l = ext.join("usr/bin").join(tool());
     if !exists(&l) {
         std::os::unix::fs::symlink(&bin, &l)?;
     }
@@ -326,46 +337,52 @@ pub fn take_over() -> Result<()> {
         run(Command::new("setfiles").arg("-F").arg("-r").arg(&ext).arg(fc).arg(&ext))?;
     }
     let mut files = Vec::new();
-    for (name, text) in [
-        ("rpm-sysext-select.service", include_str!("../units/rpm-sysext-select.service")),
-        ("rpm-sysext-units.service", include_str!("../units/rpm-sysext-units.service")),
-        ("rpm-sysext-rebuild.service", include_str!("../units/rpm-sysext-rebuild.service")),
-        ("rpm-sysext-prepare.service", include_str!("../units/rpm-sysext-prepare.service")),
-        ("rpm-sysext-prepare.path", include_str!("../units/rpm-sysext-prepare.path")),
-    ] {
-        let p = format!("/etc/systemd/system/{name}");
-        fs::write(&p, text)?;
+    for (name, text) in UNITS {
+        let p = format!("/etc/systemd/system/{}-{name}", tool());
+        fs::write(&p, text.replace("@TOOL@", tool()))?;
         files.push(p);
     }
     restorecon(&files);
     run(Command::new("systemctl").arg("daemon-reload"))?;
-    run(Command::new("systemctl").args([
-        "enable",
-        "--quiet",
-        "systemd-sysext.service",
-        "rpm-sysext-select.service",
-        "rpm-sysext-units.service",
-        "rpm-sysext-prepare.path",
-    ]))?;
-    run(Command::new("systemctl").args(["start", "rpm-sysext-prepare.path"]))
+    run(Command::new("systemctl")
+        .args(["enable", "--quiet", "systemd-sysext.service"])
+        .args(ENABLED.map(unit)))?;
+    run(Command::new("systemctl").arg("start").arg(unit("prepare.path")))
+}
+
+const UNITS: [(&str, &str); 5] = [
+    ("select.service", include_str!("../units/select.service")),
+    ("units.service", include_str!("../units/units.service")),
+    ("rebuild.service", include_str!("../units/rebuild.service")),
+    ("prepare.service", include_str!("../units/prepare.service")),
+    ("prepare.path", include_str!("../units/prepare.path")),
+];
+const ENABLED: [&str; 3] = ["select.service", "units.service", "prepare.path"];
+
+/// One of our own units.
+pub fn unit(name: &str) -> String {
+    format!("{}-{name}", tool())
 }
 
 pub fn self_uninstall() -> Result<()> {
     switch(None, true)?;
     Request::default().save()?;
-    const ENABLED: [&str; 3] =
-        ["rpm-sysext-select.service", "rpm-sysext-units.service", "rpm-sysext-prepare.path"];
-    try_run("systemctl", ["disable"].iter().chain(&ENABLED));
-    try_run("systemctl", ["stop", "rpm-sysext-prepare.path"]);
-    for n in ENABLED.iter().chain(&["rpm-sysext-rebuild.service", "rpm-sysext-prepare.service"]) {
-        let _ = fs::remove_file(format!("/etc/systemd/system/{n}"));
+    try_run("systemctl", ["disable".to_string()].into_iter().chain(ENABLED.map(unit)));
+    try_run("systemctl", ["stop".to_string(), unit("prepare.path")]);
+    for (name, _) in UNITS {
+        let _ = fs::remove_file(format!("/etc/systemd/system/{}", unit(name)));
     }
-    let _ = fs::remove_dir_all(Path::new(EXTENSIONS).join("rpm-sysext-cli"));
+    let _ = fs::remove_dir_all(cli_extension());
     refresh()?;
     try_run("systemctl", ["daemon-reload"]);
-    fs::remove_dir_all(ROOT)?;
+    fs::remove_dir_all(root(""))?;
     println!("Removed.");
     Ok(())
+}
+
+/// Puts the program on PATH. An extension of its own, for any version of the base image.
+fn cli_extension() -> PathBuf {
+    Path::new(EXTENSIONS).join(format!("{}-cli", tool()))
 }
 
 #[cfg(test)]

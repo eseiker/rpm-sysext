@@ -30,6 +30,27 @@ fn top_mount(target: &str) -> Result<Option<(String, String)>> {
         }))
 }
 
+/// An image to look at.
+pub struct Image {
+    /// `/` for the running one, without layers. Its /usr is the one of the image.
+    pub root: PathBuf,
+    /// The same without anything that is mounted on it, which shows the /var of the image.
+    pub bare: PathBuf,
+}
+
+impl Image {
+    /// The booted image. In a private mount namespace, after `reveal_base`.
+    pub fn booted(dir: &Path) -> Result<Self> {
+        fs::create_dir_all(dir)?;
+        mount(Some("/"), dir, NONE, MsFlags::MS_BIND, NONE).context("binding the root")?;
+        Ok(Image { root: "/".into(), bare: dir.into() })
+    }
+
+    pub fn unpacked(root: PathBuf) -> Self {
+        Image { bare: root.clone(), root }
+    }
+}
+
 /// Peel merged extensions off so that we see the image as it was booted.
 pub fn reveal_base() -> Result<()> {
     for t in ["/usr", "/opt"] {
@@ -43,13 +64,8 @@ pub fn reveal_base() -> Result<()> {
     Ok(())
 }
 
-/// Look at another image through the usual paths, without a writable overlay.
-pub fn use_usr_of(root: &Path) -> Result<()> {
-    bind(&root.join("usr"), Path::new("/usr"))
-}
-
 pub fn assert_usr_locked() -> Result<()> {
-    let probe = Path::new("/usr/.rpm-sysext-probe");
+    let probe = Path::new("/usr/.sysext-probe");
     if fs::File::create(probe).is_ok() {
         let _ = fs::remove_file(probe);
         bail!(
@@ -61,9 +77,8 @@ pub fn assert_usr_locked() -> Result<()> {
 }
 
 /// Identity of the base image. Layers are only valid for the package set they were built on.
-/// Must be called with no extension merged on /usr.
-pub fn base_id() -> Result<String> {
-    Ok(crate::util::sha256(&crate::db::host()?.file()?)?[..16].to_string())
+pub fn base_id(image: &Image) -> Result<String> {
+    Ok(crate::db::host()?.identity(image)?[..16].to_string())
 }
 
 const LABEL: &str = "security.selinux";
@@ -87,11 +102,11 @@ fn overlay(target: &str, lower: &Path, upper: &Path, work: &Path) -> Result<()> 
         upper.display(),
         work.display()
     );
-    mount(Some("rpm-sysext"), target, Some("overlay"), MsFlags::empty(), Some(opts.as_str()))
+    mount(Some("sysext-build"), target, Some("overlay"), MsFlags::empty(), Some(opts.as_str()))
         .with_context(|| format!("mounting a writable overlay on {target}"))
 }
 
-fn bind(src: &Path, dst: &Path) -> Result<()> {
+pub fn bind(src: &Path, dst: &Path) -> Result<()> {
     mount(Some(src), dst, NONE, MsFlags::MS_BIND | MsFlags::MS_REC, NONE)
         .with_context(|| format!("binding {} to {}", src.display(), dst.display()))
 }
@@ -142,12 +157,12 @@ impl Layout {
 /// Mount everything. After this returns, host /var is only reachable through the paths in
 /// `Layout`, which keep working because they were opened below a bind of the work directory.
 ///
-/// With `next`, the root directory of another image, /usr and /opt come from there. /etc is
-/// still the current one: bootc carries it over to the new image on shutdown.
-pub fn setup(work_on_host: &Path, caches: &[&str], next: Option<&Path>) -> Result<Layout> {
+/// /usr and /opt come from `image`, which may be the one that boots next. /etc is still the
+/// current one: bootc carries it over to the new image on shutdown.
+pub fn setup(work_on_host: &Path, caches: &[&str], image: &Image) -> Result<Layout> {
     let mut l = Layout::new(work_on_host);
-    let base = next.unwrap_or(Path::new("/"));
-    if next.is_some() {
+    let base = &image.root;
+    if base != Path::new("/") {
         for etc in ["etc", "usr/etc"] {
             let p = base.join(etc).join(FILE_CONTEXTS);
             if p.exists() {
@@ -176,7 +191,8 @@ pub fn setup(work_on_host: &Path, caches: &[&str], next: Option<&Path>) -> Resul
     populate_var(&l.var)?;
     // Downloads and saved local packages stay visible inside.
     let mut shared: Vec<_> = caches.iter().map(|c| (*c, *c)).collect();
-    shared.push(("local", "lib/rpm-sysext/local"));
+    let local = format!("lib/{}/local", crate::state::tool());
+    shared.push(("local", &local));
     for (host, inside) in shared {
         let (src, dst) = (crate::state::root(host), l.var.join(inside));
         fs::create_dir_all(&src)?;
@@ -189,11 +205,11 @@ pub fn setup(work_on_host: &Path, caches: &[&str], next: Option<&Path>) -> Resul
     bind(work_on_host, &hold)?;
     bind(&l.var, Path::new("/var"))?;
 
-    // The kernel is shared. Without this a scriptlet could load SELinux policy, trigger
+    // The kernel is shared. Without this a scriptlet could load SELinux policy or AppArmor profiles, trigger
     // device events or change other settings of the running system, even in a dry run.
     // libselinux takes a read-only selinuxfs as "disabled", which is what we want: labels
     // are set at the end, from the host's policy.
-    for p in ["/sys/fs/selinux", "/sys"] {
+    for p in ["/sys/fs/selinux", "/sys/kernel/security", "/sys"] {
         if top_mount(p)?.is_some() {
             read_only(p)?;
         }

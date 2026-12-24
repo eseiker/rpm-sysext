@@ -10,7 +10,7 @@ mod state;
 mod util;
 
 use anyhow::{bail, Context, Result};
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use next::NextImage;
 use state::*;
 use std::fs;
@@ -20,7 +20,8 @@ use std::path::Path;
 use std::process::Command;
 use util::*;
 
-/// Layer RPM packages on bootc hosts, rpm-ostree style, using dnf and systemd-sysext.
+/// Layer packages on bootc hosts, rpm-ostree style, using the distribution's package manager and
+/// systemd-sysext.
 #[derive(Parser)]
 #[command(version, arg_required_else_help = true)]
 struct Cli {
@@ -46,15 +47,18 @@ struct Tx {
 
 #[derive(Args, Clone, Default)]
 struct DnfOpts {
-    /// Enable a repository (remembered for rebuilds)
+    /// Enable a repository (dnf; remembered for rebuilds)
     #[arg(long, value_name = "REPO")]
     enablerepo: Vec<String>,
-    /// Disable a repository (remembered for rebuilds)
+    /// Disable a repository (dnf; remembered for rebuilds)
     #[arg(long, value_name = "REPO")]
     disablerepo: Vec<String>,
     /// Set a dnf option (remembered for rebuilds)
     #[arg(long, value_name = "KEY=VALUE")]
     setopt: Vec<String>,
+    /// Pass an option to the package manager, whichever it is (remembered for rebuilds)
+    #[arg(long, value_name = "OPTION", allow_hyphen_values = true)]
+    option: Vec<String>,
 }
 
 #[derive(Subcommand)]
@@ -67,7 +71,7 @@ enum Cmd {
         #[arg(short, long)]
         verbose: bool,
     },
-    /// Add packages: names, globs, @groups, provides, file paths, .rpm files or URLs
+    /// Add packages: whatever the package manager takes, or package files and URLs of them
     #[command(visible_alias = "in")]
     Install {
         #[arg(required = true)]
@@ -75,7 +79,7 @@ enum Cmd {
         /// Remove these requested packages in the same transaction
         #[arg(long, value_name = "PKG")]
         uninstall: Vec<String>,
-        /// Enable this COPR project first
+        /// Enable this COPR project first (dnf)
         #[arg(long, value_name = "OWNER/PROJECT")]
         copr: Vec<String>,
         #[command(flatten)]
@@ -149,7 +153,7 @@ enum Cmd {
         #[arg(short = 'm', long)]
         repomd: bool,
     },
-    /// Manage COPR repositories
+    /// Manage COPR repositories (dnf)
     Copr {
         #[command(subcommand)]
         cmd: CoprCmd,
@@ -157,22 +161,22 @@ enum Cmd {
     /// Download current repository metadata
     #[command(visible_alias = "makecache")]
     RefreshMd,
-    /// Search packages (dnf)
+    /// Search packages
     #[command(disable_help_flag = true)]
     Search(Pass),
-    /// Show package details (dnf)
+    /// Show package details
     #[command(disable_help_flag = true)]
     Info(Pass),
-    /// List packages (dnf)
+    /// List packages
     #[command(disable_help_flag = true, visible_alias = "ls")]
     List(Pass),
-    /// Find what provides a file or capability (dnf)
+    /// Find what provides a file or capability (not with apt)
     #[command(disable_help_flag = true, visible_alias = "whatprovides")]
     Provides(Pass),
     /// Query repositories (dnf)
     #[command(disable_help_flag = true)]
     Repoquery(Pass),
-    /// List repositories (dnf)
+    /// List repositories (not with apt)
     #[command(disable_help_flag = true)]
     Repolist(Pass),
     /// Set up boot integration and put this binary on PATH
@@ -204,7 +208,7 @@ enum OverrideCmd {
         #[command(flatten)]
         tx: Tx,
     },
-    /// Replace base packages with the repository version, or with .rpm files or URLs
+    /// Replace base packages with the repository version, or with package files or URLs of them
     Replace {
         #[arg(required = true)]
         packages: Vec<String>,
@@ -248,6 +252,10 @@ enum DbCmd {
 }
 
 fn main() {
+    // Rust ignores SIGPIPE, which makes `status | head` a panic.
+    use nix::sys::signal::{signal, SigHandler, Signal};
+    // SAFETY: the default action runs none of our code.
+    let _ = unsafe { signal(Signal::SIGPIPE, SigHandler::SigDfl) };
     if let Err(e) = real_main() {
         eprintln!("error: {e:#}");
         std::process::exit(1);
@@ -261,12 +269,23 @@ fn need_root() -> Result<()> {
     Ok(())
 }
 
-fn passthrough(verb: &str, p: Pass) -> Result<()> {
-    Err(Command::new(solver::host()?.program()).arg(verb).args(p.args).exec().into())
+fn passthrough(verb: &'static str, p: Pass) -> Result<()> {
+    let solver = solver::host()?;
+    let Some(cmd) = solver.query(verb) else { bail!("{} has no `{verb}`", solver.program()) };
+    Err(Command::new(cmd[0]).args(&cmd[1..]).args(p.args).exec().into())
+}
+
+fn need_dnf() -> Result<()> {
+    if tool() != "rpm-sysext" {
+        bail!("this is only for systems with dnf");
+    }
+    Ok(())
 }
 
 fn real_main() -> Result<()> {
-    match Cli::parse().cmd {
+    // The same program under the name that fits the system.
+    let cli = Cli::command().name(tool()).bin_name(tool());
+    match Cli::from_arg_matches(&cli.get_matches())?.cmd {
         Cmd::Status { json, verbose } => status(json, verbose),
         Cmd::Search(p) => passthrough("search", p),
         Cmd::Info(p) => passthrough("info", p),
@@ -275,7 +294,7 @@ fn real_main() -> Result<()> {
         Cmd::Repoquery(p) => passthrough("repoquery", p),
         Cmd::Repolist(p) => passthrough("repolist", p),
         Cmd::Db { cmd } => db(cmd),
-        Cmd::Copr { cmd: CoprCmd::List } => copr::list(),
+        Cmd::Copr { cmd: CoprCmd::List } => need_dnf().and_then(|()| copr::list()),
         cmd => {
             need_root()?;
             privileged(cmd)
@@ -299,11 +318,14 @@ fn privileged(cmd: Cmd) -> Result<()> {
     let mut r = Request::load()?;
     match cmd {
         Cmd::Install { packages, uninstall, copr, dnf, tx } => {
+            if !copr.is_empty() {
+                need_dnf()?;
+            }
             for p in &copr {
                 copr::enable(p, None, tx.assumeyes)?;
             }
             drop_requested(&mut r, &uninstall)?;
-            add_options(&mut r, &dnf);
+            add_options(&mut r, &dnf)?;
             add_requested(&mut r, &packages)?;
             transact(r, &tx, Mode::Change)
         }
@@ -348,8 +370,8 @@ fn privileged(cmd: Cmd) -> Result<()> {
             }
             OverrideCmd::Replace { packages, tx } => {
                 for p in packages {
-                    let spec = match import_rpm(&p)? {
-                        Some((_, f)) => format!("{ROOT}/local/{f}"),
+                    let spec = match import_file(&p)? {
+                        Some((_, f)) => root("local").join(f).to_string_lossy().into_owned(),
                         None => p,
                     };
                     push_unique(&mut r.override_replace, spec);
@@ -397,6 +419,7 @@ fn privileged(cmd: Cmd) -> Result<()> {
             }
             Ok(())
         }
+        Cmd::Copr { .. } if need_dnf().is_err() => need_dnf(),
         Cmd::Copr { cmd } => match cmd {
             CoprCmd::Enable { project, chroot, assumeyes } => {
                 copr::enable(&project, chroot.as_deref(), assumeyes)
@@ -408,7 +431,7 @@ fn privileged(cmd: Cmd) -> Result<()> {
         Cmd::RefreshMd => solver::host()?.refresh_metadata(),
         Cmd::SelfInstall => deploy::self_install(),
         Cmd::SelfUninstall { assumeyes } => {
-            if !assumeyes && !confirm("Remove every layer and rpm-sysext itself?")? {
+            if !assumeyes && !confirm(&format!("Remove every layer and {} itself?", tool()))? {
                 bail!("aborted");
             }
             deploy::self_uninstall()
@@ -423,7 +446,10 @@ fn push_unique(v: &mut Vec<String>, s: String) {
     }
 }
 
-fn add_options(r: &mut Request, d: &DnfOpts) {
+fn add_options(r: &mut Request, d: &DnfOpts) -> Result<()> {
+    if [&d.enablerepo, &d.disablerepo, &d.setopt].iter().any(|v| !v.is_empty()) {
+        need_dnf()?;
+    }
     for (flag, vals) in
         [("enablerepo", &d.enablerepo), ("disablerepo", &d.disablerepo), ("setopt", &d.setopt)]
     {
@@ -431,17 +457,25 @@ fn add_options(r: &mut Request, d: &DnfOpts) {
             push_unique(&mut r.solver_options, format!("--{flag}={v}"));
         }
     }
+    for o in &d.option {
+        if !o.starts_with('-') {
+            bail!("`{o}` is not an option");
+        }
+        push_unique(&mut r.solver_options, o.clone());
+    }
+    Ok(())
 }
 
 /// Copy a local or remote package file into our store, so that rebuilds do not depend on the original.
-fn import_rpm(spec: &str) -> Result<Option<(String, String)>> {
+fn import_file(spec: &str) -> Result<Option<(String, String)>> {
     let db = db::host()?;
-    if !spec.ends_with(db.suffix()) {
+    if !db.is_package_file(spec) {
         return Ok(None);
     }
     let dir = root("local");
     fs::create_dir_all(&dir)?;
-    let tmp = dir.join(format!(".incoming{}", db.suffix()));
+    // With the original ending, which some package managers look at.
+    let tmp = dir.join(format!(".incoming-{}", spec.rsplit('/').next().unwrap_or("package")));
     if spec.starts_with("https://") || spec.starts_with("http://") {
         run(curl().args(["--progress-bar", "-o"]).arg(&tmp).args(["--", spec]))?;
     } else {
@@ -460,7 +494,7 @@ fn add_requested(r: &mut Request, specs: &[String]) -> Result<()> {
         if s.starts_with('-') {
             bail!("bad package name: {s}");
         }
-        match import_rpm(s)? {
+        match import_file(s)? {
             Some((name, file)) => {
                 r.packages.retain(|p| *p != name);
                 r.local.insert(name, file);
@@ -483,7 +517,8 @@ fn drop_requested(r: &mut Request, specs: &[String]) -> Result<()> {
                 bail!("{s} was not requested; it is a dependency of something that was");
             }
             bail!(
-                "{s} is not layered (to hide a base package use `rpm-sysext override remove {s}`)"
+                "{s} is not layered (to hide a base package use `{} override remove {s}`)",
+                tool()
             );
         }
     }
@@ -568,7 +603,7 @@ fn transact(req: Request, tx: &Tx, mode: Mode) -> Result<()> {
     req.save()?;
     prune(2)?;
     if tx.staged {
-        println!("Generation {id} will be used from the next boot (or `rpm-sysext apply-live`).");
+        println!("Generation {id} will be used from the next boot (or `{} apply-live`).", tool());
     } else {
         println!("Generation {id} is live.");
     }
@@ -677,7 +712,10 @@ fn prepare(next: NextImage) -> Result<()> {
 fn prepare_again() {
     if next::is_staged() {
         println!("The layer for the staged image is updated in the background.");
-        try_run("systemctl", ["start", "--no-block", "rpm-sysext-prepare.service"]);
+        try_run(
+            "systemctl",
+            ["start".into(), "--no-block".into(), deploy::unit("prepare.service")],
+        );
     }
 }
 
@@ -827,7 +865,7 @@ fn status(json: bool, verbose: bool) -> Result<()> {
         if deploy::is_stale() { "layer needs a rebuild for this base image" } else { "idle" }
     );
     if gens.is_empty() {
-        println!("No layers. Use `rpm-sysext install PACKAGE`.");
+        println!("No layers. Use `{} install PACKAGE`.", tool());
         return Ok(());
     }
     println!("Generations:");

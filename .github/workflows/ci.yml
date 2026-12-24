@@ -18,7 +18,7 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
-      - run: shellcheck -e SC2016,SC2086 tests/*.sh
+      - run: shellcheck -x -e SC2016,SC2086 tests/*.sh
 
   build:
     strategy:
@@ -62,11 +62,32 @@ jobs:
       - run: mkdir rpm && sudo podman run --rm -v "$PWD:/src" -w /src --entrypoint /bin/sh ${{ matrix.image }} tests/build-rpm.sh rpm
       - run: sudo --preserve-env=GITHUB_ACTIONS tests/integration.sh ${{ matrix.image }} rpm-sysext-${{ matrix.arch }} rpm/*.rpm
 
+  backends:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { kind: pacman, image: "ghcr.io/bootcrew/arch-bootc:latest", arch: x86_64, runner: ubuntu-24.04 }
+          - { kind: dpkg, image: "ghcr.io/daemoncores/debian-bootc:latest", arch: x86_64, runner: ubuntu-24.04 }
+          - { kind: dpkg, image: "ghcr.io/daemoncores/debian-bootc:latest", arch: aarch64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v7
+        with:
+          name: rpm-sysext-${{ matrix.arch }}
+      - run: chmod +x rpm-sysext-${{ matrix.arch }}
+      - run: sudo modprobe -a erofs overlay || true
+      - run: sudo podman pull --quiet ${{ matrix.image }}
+      - run: sudo --preserve-env=GITHUB_ACTIONS tests/backends.sh ${{ matrix.kind }} ${{ matrix.image }} rpm-sysext-${{ matrix.arch }}
+
   # Users get what COPR builds from a program that runs in early boot, so only build commits
   # that passed. The secret is the project's custom webhook, ending in the package name.
   copr:
     if: github.event_name == 'push'
-    needs: [check, integration]
+    needs: [check, integration, backends]
     runs-on: ubuntu-24.04
     steps:
       - run: |
@@ -85,7 +106,7 @@ jobs:
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [check, integration]
+    needs: [check, integration, backends]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
