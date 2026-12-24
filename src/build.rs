@@ -62,7 +62,7 @@ pub fn main(work: &Path) -> Result<()> {
         extra: r.solver_options.clone(),
     };
     fs::create_dir_all(solver::CONFIG)?;
-    solver.prepare(&o, &image, &base_id).context("setting up the package manager")?;
+    solver.prepare(&o, &base_id).context("setting up the package manager")?;
     // An image update may have dropped the package on its own.
     let remove: Vec<_> = r.override_remove.iter().filter(|p| db.provides(p)).cloned().collect();
     let (files, names): (Vec<_>, Vec<_>) =

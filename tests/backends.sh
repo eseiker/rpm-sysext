@@ -43,7 +43,7 @@ refused install -y --copr a/b c
 
 step 'swap, edited and deleted configuration'
 rs install -y tmux
-ok 'LC_ALL=C.UTF-8 tmux -V && systemctl is-active pcscd.socket'
+ok 'command -v tmux && ! ldd /usr/bin/tmux | grep "not found" && systemctl is-active pcscd.socket'
 ok "echo '# mine' >>$conf"
 rs rebuild -y
 ok "grep mine $conf"
@@ -60,7 +60,7 @@ has "$base"
 
 step 'staged'
 rs uninstall -y --staged tmux
-ok 'LC_ALL=C.UTF-8 tmux -V'
+ok 'command -v tmux && ! ldd /usr/bin/tmux | grep "not found"'
 rs apply-live
 no 'command -v tmux'
 

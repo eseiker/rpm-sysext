@@ -1,7 +1,6 @@
 //! Debian and derivatives.
 use super::{transaction, Options, Solver, CONFIG};
 use crate::db::{package_name, Pkgs};
-use crate::sandbox::Image;
 use crate::util::*;
 use anyhow::Result;
 use std::fs;
@@ -70,7 +69,7 @@ impl Solver for Apt {
         rel.starts_with("apt/")
     }
 
-    fn prepare(&self, o: &Options, _image: &Image, _base_id: &str) -> Result<()> {
+    fn prepare(&self, o: &Options, _base_id: &str) -> Result<()> {
         // apt reads the file in APT_CONFIG first and only then the ones in /etc, so to have the
         // last word, the directory with those has to be another one.
         let parts = Path::new(CONFIG).join("apt.conf.d");

@@ -5,7 +5,7 @@
 //! package files. New versions come with new images.
 use super::{transaction, Options, Solver, CONFIG};
 use crate::db::Pkgs;
-use crate::sandbox::{bind, Image};
+use crate::sandbox::bind;
 use crate::util::*;
 use anyhow::{Context, Result};
 use std::fs;
@@ -108,7 +108,7 @@ impl Solver for Pacman {
         rel == "pacman.conf" || rel.starts_with("pacman.d/")
     }
 
-    fn prepare(&self, o: &Options, image: &Image, base_id: &str) -> Result<()> {
+    fn prepare(&self, o: &Options, base_id: &str) -> Result<()> {
         let conf = output(&mut std::process::Command::new("pacman-conf"))?;
         let db = Path::new("/").join(crate::db::pacman_path().context("no DBPath")?).join("sync");
         // Not in the layer: large, and the same for all layers of an image.
@@ -133,7 +133,7 @@ impl Solver for Pacman {
         bind(&sync, &db)?;
         fs::create_dir_all(format!("{CACHE}/pkg"))?;
 
-        let made = archive(crate::db::pacman_built(&image.root)?);
+        let made = archive(crate::db::pacman_built(Path::new("/"))?);
         // Arch Linux ARM has no archive.
         let archived = |repo: &str| std::env::consts::ARCH == "x86_64" && ARCHIVED.contains(&repo);
         let all_servers = |repo: &str, mut urls: Vec<String>| {

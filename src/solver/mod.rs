@@ -1,7 +1,6 @@
 //! The program that resolves dependencies, downloads packages and runs the transaction. Several
 //! of these can sit on top of one kind of package database, see `db`.
 use crate::db::Pkgs;
-use crate::sandbox::Image;
 use crate::util::*;
 use anyhow::{anyhow, bail, Result};
 use std::path::Path;
@@ -20,8 +19,8 @@ pub trait Solver {
     /// Is this path in /etc a repository definition or a key for one?
     fn is_repo_config(&self, rel: &str) -> bool;
 
-    /// Called in the sandbox before anything else.
-    fn prepare(&self, _o: &Options, _image: &Image, _base_id: &str) -> Result<()> {
+    /// Called in the sandbox before anything else, while /usr is still as in the image.
+    fn prepare(&self, _o: &Options, _base_id: &str) -> Result<()> {
         Ok(())
     }
     fn remove(&self, o: &Options, specs: &[String]) -> Result<()>;
