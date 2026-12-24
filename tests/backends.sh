@@ -114,8 +114,9 @@ rs reset -y
 no 'command -v zsh'
 has "$base"
 lacks zsh
+# The Debian image writes network/interfaces at every boot.
 left=$(diff <(echo "$before") <(etc) | grep '^[<>]' |
-    grep -vE '/etc/(passwd|group|g?shadow|sub[ug]id|shells|pacman.d/gnupg/.*)-? ' || true)
+    grep -vE '/etc/(passwd|group|g?shadow|sub[ug]id|shells|pacman.d/gnupg/.*|network/interfaces)-? ' || true)
 [[ -z $left ]] || fail "left in /etc: $left"
 
 step 'self-uninstall'
