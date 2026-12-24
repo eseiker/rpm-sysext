@@ -1,6 +1,13 @@
 [Unit]
 Description=Rebuild the @TOOL@ layer for the booted image
+StartLimitIntervalSec=1d
+StartLimitBurst=12
 
 [Service]
 Type=oneshot
 ExecStart=/var/lib/@TOOL@/bin/@TOOL@ internal rebuild-if-stale
+# For example because nobody has set up the network yet
+Restart=on-failure
+RestartSec=30s
+RestartSteps=5
+RestartMaxDelaySec=1h

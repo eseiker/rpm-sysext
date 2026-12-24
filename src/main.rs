@@ -599,7 +599,12 @@ fn transact(req: Request, tx: &Tx, mode: Mode) -> Result<()> {
     }
 
     let id = built.store()?;
-    deploy::switch(Some(id), !tx.staged)?;
+    if let Err(e) = deploy::switch(Some(id), !tx.staged) {
+        if State::load()?.current != Some(id) {
+            let _ = fs::remove_dir_all(gen_dir(id));
+        }
+        return Err(e);
+    }
     req.save()?;
     prune(2)?;
     if tx.staged {

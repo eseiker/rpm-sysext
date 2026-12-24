@@ -2,9 +2,15 @@
 Description=Build the @TOOL@ layer for the staged image
 Wants=network-online.target
 After=network-online.target
+StartLimitIntervalSec=1d
+StartLimitBurst=12
 
 [Service]
 Type=oneshot
 Nice=10
 IOSchedulingClass=idle
 ExecStart=/var/lib/@TOOL@/bin/@TOOL@ prepare
+Restart=on-failure
+RestartSec=30s
+RestartSteps=5
+RestartMaxDelaySec=1h
