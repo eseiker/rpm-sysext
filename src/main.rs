@@ -4,6 +4,7 @@ mod db;
 mod deploy;
 mod etc;
 mod next;
+mod offline;
 mod platform;
 mod sandbox;
 mod solver;
@@ -17,7 +18,7 @@ use state::*;
 use std::fs;
 use std::io::IsTerminal;
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use util::*;
 
@@ -115,7 +116,7 @@ enum Cmd {
     Prepare {
         /// Use the image unpacked in this directory instead of the staged one
         #[arg(long, value_name = "DIR")]
-        root: Option<std::path::PathBuf>,
+        root: Option<PathBuf>,
     },
     /// Rebuild from scratch even if nothing changed
     Rebuild {
@@ -186,6 +187,15 @@ enum Cmd {
     SelfUninstall {
         #[arg(short = 'y', long)]
         assumeyes: bool,
+    },
+    /// Set up a system that bootc has just installed, from outside, with a layer for its first boot
+    Offline {
+        /// Where its file system is mounted
+        root: PathBuf,
+        /// A file as in /run/sysext-packages.d, for a platform that has it there after booting
+        #[arg(long, value_name = "FILE")]
+        platform: Vec<PathBuf>,
+        packages: Vec<String>,
     },
     #[command(hide = true)]
     Internal { what: String, arg: Option<String> },
@@ -311,9 +321,13 @@ fn privileged(cmd: Cmd) -> Result<()> {
             ("boot-select", _) => deploy::boot_select(),
             ("boot-units", _) => deploy::boot_units(),
             ("take-over", _) => deploy::take_over(),
+            ("label", Some(var)) => offline::label(var),
             ("rebuild-if-stale", _) => rebuild_if_stale(),
             _ => bail!("unknown internal command"),
         };
+    }
+    if let Cmd::Offline { root, platform, packages } = &cmd {
+        return offline::main(root, platform, packages);
     }
     let _lock = lock()?;
     let mut r = Request::load()?;

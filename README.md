@@ -127,6 +127,20 @@ If the packages that people asked for stop the build, there is still a layer wit
 the platform, and the rest is tried again. `override remove` also works on these packages.
 `repo` is not there for Debian and Arch Linux yet.
 
+## For installers
+
+    rpm-sysext offline /mnt --platform sysext-packages.toml zsh
+
+sets up a system that bootc has just installed, before it runs for the first time, and builds the
+layer for it. `/mnt` is the file system that bootc installed to, with ostree or composefs.
+`--platform` takes a file as in `sysext-packages.d`; the system needs one with the same content
+when it boots, whatever its name. Packages to request can follow.
+
+The package manager and everything else comes from the new system. The one here only needs
+overlayfs, EROFS, loop devices, a network, and extended attributes of the target's file system
+(ext4: `CONFIG_EXT4_FS_SECURITY`). SELinux labels are set even if this kernel has no SELinux. If a
+layer cannot be built, the command fails, and the system tries again after booting.
+
 ## COPR
 
     sudo rpm-sysext install --copr OWNER/PROJECT PACKAGE
@@ -187,7 +201,8 @@ that supports overlayfs upper layers (ext4, btrfs, xfs with ftype=1).
 New, and tested in virtual machines and containers more than on real hosts. CI runs
 `tests/integration.sh` on AlmaLinux Kitten 10 (dnf 4) and Fedora 44 (dnf 5), on x86_64 and
 aarch64, and the shorter `tests/backends.sh` on Debian 13 (x86_64 and aarch64) and Arch Linux
-(x86_64). dpkg and pacman are the newest part. If a layer gets in the way, `rpm-sysext reset` goes back to the plain image.
+(x86_64). `tests/offline.sh` installs Fedora (ostree and composefs) and Kitten to a disk and boots
+them with SELinux in QEMU. dpkg and pacman are the newest part. If a layer gets in the way, `rpm-sysext reset` goes back to the plain image.
 
 The package database (`src/db`) and the program that resolves dependencies (`src/solver`) are
 separate on purpose, so that zypper or apt-rpm can be added next to dnf.

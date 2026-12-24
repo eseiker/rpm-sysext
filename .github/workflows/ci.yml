@@ -83,11 +83,33 @@ jobs:
       - run: sudo podman pull --quiet ${{ matrix.image }}
       - run: sudo --preserve-env=GITHUB_ACTIONS tests/backends.sh ${{ matrix.kind }} ${{ matrix.image }} rpm-sysext-${{ matrix.arch }}
 
+  # Installed with a layer, then booted: with SELinux, and with bootc's own way to put a root together.
+  offline:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { image: "quay.io/fedora/fedora-bootc:44", backend: ostree }
+          - { image: "quay.io/fedora/fedora-bootc:44", backend: composefs }
+          - { image: "quay.io/almalinuxorg/almalinux-bootc:10-kitten", backend: ostree }
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v7
+        with:
+          name: rpm-sysext-x86_64
+      - run: chmod +x rpm-sysext-x86_64
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf attr
+      - run: sudo modprobe -a erofs overlay || true
+      - run: sudo --preserve-env=GITHUB_ACTIONS tests/offline.sh ${{ matrix.image }} ${{ matrix.backend }} rpm-sysext-x86_64
+
   # Users get what COPR builds from a program that runs in early boot, so only build commits
   # that passed. The secret is the project's custom webhook, ending in the package name.
   copr:
     if: github.event_name == 'push'
-    needs: [check, integration, backends]
+    needs: [check, integration, backends, offline]
     runs-on: ubuntu-24.04
     steps:
       - run: |
@@ -106,7 +128,7 @@ jobs:
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [check, integration, backends]
+    needs: [check, integration, backends, offline]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

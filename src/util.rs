@@ -97,8 +97,22 @@ pub fn copy_node(src: &Path, dst: &Path) -> Result<bool> {
     Ok(true)
 }
 
+pub const ENFORCE: &str = "/sys/fs/selinux/enforce";
+pub const FILE_CONTEXTS: &str = "/etc/selinux/targeted/contexts/files/file_contexts";
+
+/// Does this system use SELinux? While it is not running, its settings have to tell.
+pub fn selinux() -> bool {
+    if Path::new(ENFORCE).exists() {
+        return true;
+    }
+    let config = fs::read_to_string("/etc/selinux/config").unwrap_or_default();
+    std::env::var_os("SYSTEMD_OFFLINE").is_some()
+        && Path::new(FILE_CONTEXTS).exists()
+        && config.lines().any(|l| matches!(l.trim(), "SELINUX=enforcing" | "SELINUX=permissive"))
+}
+
 pub fn restorecon(paths: &[String]) {
-    if paths.is_empty() || !Path::new("/sys/fs/selinux/enforce").exists() {
+    if paths.is_empty() || !Path::new(ENFORCE).exists() {
         return;
     }
     let child = Command::new("xargs")

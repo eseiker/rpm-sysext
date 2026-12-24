@@ -21,13 +21,20 @@ pub const REPO: &str = "sysext-platform-";
 pub type Repo = BTreeMap<String, String>;
 
 /// All files together, without what is for other images.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Platform {
     /// Where the rest comes from.
     pub files: Vec<String>,
     pub sets: Vec<Set>,
     pub repos: BTreeMap<String, Repo>,
+}
+
+/// The layer does not depend on the names of the files, which an installer may not know.
+impl PartialEq for Platform {
+    fn eq(&self, other: &Self) -> bool {
+        (&self.sets, &self.repos) == (&other.sets, &other.repos)
+    }
 }
 
 /// These belong together: without one of them, the others are left out as well.
