@@ -1,6 +1,7 @@
 //! The program that resolves dependencies, downloads packages and runs the transaction. Several
 //! of these can sit on top of one kind of package database, see `db`.
 use crate::db::Pkgs;
+use crate::platform::Repo;
 use crate::util::*;
 use anyhow::{anyhow, bail, Result};
 use std::path::Path;
@@ -23,9 +24,22 @@ pub trait Solver {
     fn prepare(&self, _o: &Options, _base_id: &str) -> Result<()> {
         Ok(())
     }
+    /// Set up a repository for the build only: a file name that contains `name`, relative to
+    /// /etc, and its content. None if there is one with this ID already.
+    fn repo(&self, _name: &str, id: &str, _keys: &Repo) -> Result<Option<(String, String)>> {
+        bail!("repository {id}: not supported with {}", self.program())
+    }
+    /// Options to use repositories that are off by default.
+    fn with_repos(&self, _ids: &[String]) -> Vec<String> {
+        Vec::new()
+    }
     fn remove(&self, o: &Options, specs: &[String]) -> Result<()>;
     /// Move installed packages to the repository version.
     fn update(&self, o: &Options, names: &[String]) -> Result<()>;
+    /// Move installed packages to what the repositories prefer, even if that is older.
+    fn sync(&self, o: &Options, names: &[String]) -> Result<()> {
+        self.update(o, names)
+    }
     /// Replace installed packages with these files, even with older versions.
     fn replace(&self, o: &Options, files: &[String]) -> Result<()>;
     /// Add packages without touching the ones in `locked`.

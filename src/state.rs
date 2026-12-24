@@ -1,5 +1,6 @@
 //! On-disk state: the requested package set and the generations built from it.
 use crate::next::NextImage;
+use crate::platform::Platform;
 use anyhow::{Context, Result};
 use nix::fcntl::{Flock, FlockArg};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -78,9 +79,12 @@ pub struct Manifest {
     pub base_id: String,
     pub base_name: String,
     pub request: Request,
+    pub platform: Platform,
     pub packages: PkgDiff,
     /// Requests the base image already satisfies.
     pub inactive: Vec<String>,
+    /// What did not work out although the build did.
+    pub notes: Vec<String>,
     /// Paths relative to /etc that the layer created.
     pub etc: BTreeMap<String, EtcEntry>,
     /// Unit name -> owning package (nevra), for units shipped by the layer.

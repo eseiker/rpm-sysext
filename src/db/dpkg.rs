@@ -159,7 +159,7 @@ impl Database for Dpkg {
             query(&["-W", "-f", F]).args(args).output().map(good).unwrap_or_default()
         };
         if let Some(l) = ask(&[name]).first() {
-            return version.map_or(true, |v| l.split('\t').nth(2) == Some(v));
+            return version.is_none_or(|v| l.split('\t').nth(2) == Some(v));
         }
         // Virtual packages: `mail-transport-agent, foo (= 1.0)`
         version.is_none()

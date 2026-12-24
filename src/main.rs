@@ -4,6 +4,7 @@ mod db;
 mod deploy;
 mod etc;
 mod next;
+mod platform;
 mod sandbox;
 mod solver;
 mod state;
@@ -306,7 +307,7 @@ fn privileged(cmd: Cmd) -> Result<()> {
     if let Cmd::Internal { what, arg } = &cmd {
         return match (what.as_str(), arg) {
             ("build", Some(d)) => build::main(Path::new(d)),
-            ("base-id", Some(next)) => deploy::print_base_id(next),
+            ("base", Some(next)) => deploy::print_base(next),
             ("boot-select", _) => deploy::boot_select(),
             ("boot-units", _) => deploy::boot_units(),
             ("take-over", _) => deploy::take_over(),
@@ -402,6 +403,14 @@ fn privileged(cmd: Cmd) -> Result<()> {
             deploy::switch(None, true)?;
             Request::default().save()?;
             println!("Back to the plain base image.");
+            let platform = deploy::base(None)?.platform;
+            if !platform.is_empty() {
+                println!(
+                    "At the next boot, the packages for this platform return. To do without them, \
+                     link /etc/sysext-packages.d/{} to /dev/null.",
+                    platform.files.join(" and ")
+                );
+            }
             Ok(())
         }
         Cmd::ApplyLive => deploy::switch(State::load()?.current, true),
@@ -534,9 +543,18 @@ enum Mode {
 }
 
 fn transact(req: Request, tx: &Tx, mode: Mode) -> Result<()> {
+    apply(&req, tx, mode)?;
+    if tx.dry_run {
+        return Ok(());
+    }
+    req.save()
+}
+
+/// `transact` without making this what people asked for.
+fn apply(req: &Request, tx: &Tx, mode: Mode) -> Result<()> {
     let st = State::load()?;
     let current = st.current_manifest()?;
-    if req.is_empty() {
+    if req.is_empty() && deploy::base(None)?.platform.is_empty() {
         if mode == Mode::Check {
             println!("No packages are layered.");
             std::process::exit(77);
@@ -550,7 +568,6 @@ fn transact(req: Request, tx: &Tx, mode: Mode) -> Result<()> {
             return Ok(());
         }
         deploy::switch(None, !tx.staged)?;
-        req.save()?;
         println!("Back to the plain base image.");
         return Ok(());
     }
@@ -580,7 +597,7 @@ fn transact(req: Request, tx: &Tx, mode: Mode) -> Result<()> {
             std::process::exit(77);
         }
         // The request may still differ, e.g. a dependency that is now wanted explicitly.
-        if !tx.dry_run && current.is_some_and(|c| c.request == req) {
+        if !tx.dry_run && current.is_some_and(|c| c.request == *req && c.platform == m.platform) {
             println!("Nothing to do.");
             return Ok(());
         }
@@ -605,7 +622,6 @@ fn transact(req: Request, tx: &Tx, mode: Mode) -> Result<()> {
         }
         return Err(e);
     }
-    req.save()?;
     prune(2)?;
     if tx.staged {
         println!("Generation {id} will be used from the next boot (or `{} apply-live`).", tool());
@@ -676,14 +692,15 @@ impl Drop for Built {
 /// Build the layer for an image that is not running yet, so that it is there on first boot.
 fn prepare(next: NextImage) -> Result<()> {
     let request = Request::load()?;
-    if request.is_empty() {
+    let base = deploy::base(Some(&next))?;
+    if request.is_empty() && base.platform.is_empty() {
         println!("No packages are layered.");
         return Ok(());
     }
     let st = State::load()?;
-    let base = deploy::base_id(Some(&next))?;
-    let fits = |m: &Manifest| m.base_id == base && m.request == request;
-    let id = match generations()?.into_iter().find(fits) {
+    let for_image = |m: &Manifest| m.base_id == base.id && m.platform == base.platform;
+    let mut failed = None;
+    let id = match generations()?.into_iter().find(|m| for_image(m) && m.request == request) {
         Some(m) => {
             println!("Generation {} already fits the staged image.", m.id);
             m.id
@@ -696,15 +713,33 @@ fn prepare(next: NextImage) -> Result<()> {
                 cache_only: false,
                 next: Some(next.clone()),
             };
-            let built = Built::new(&job).or_else(|_| {
-                eprintln!("Trying again with cached metadata and packages.");
-                (job.refresh, job.cache_only) = (false, true);
-                Built::new(&job)
-            })?;
-            if built.manifest.base_id != base {
-                bail!("the staged image changed during the build");
+            let mut build = |request: &Request| {
+                job.request = request.clone();
+                (job.refresh, job.cache_only) = (true, false);
+                let built = Built::new(&job).or_else(|_| {
+                    eprintln!("Trying again with cached metadata and packages.");
+                    (job.refresh, job.cache_only) = (false, true);
+                    Built::new(&job)
+                })?;
+                if built.manifest.base_id != base.id {
+                    bail!("the staged image changed during the build");
+                }
+                built.store()
+            };
+            match build(&request) {
+                Ok(id) => id,
+                Err(e) if request.is_empty() || base.platform.is_empty() => return Err(e),
+                Err(e) => {
+                    failed = Some(e);
+                    match generations()?.into_iter().find(for_image) {
+                        Some(m) => m.id,
+                        None => {
+                            eprintln!("{PLATFORM_ONLY}");
+                            build(&Request::default())?
+                        }
+                    }
+                }
             }
-            built.store()?
         }
     };
     let mut st = State::load()?;
@@ -712,8 +747,12 @@ fn prepare(next: NextImage) -> Result<()> {
     st.save()?;
     prune(2)?;
     println!("Generation {id} is ready for the next image.");
-    Ok(())
+    // It has not got everything, so this is not over.
+    failed.map_or(Ok(()), Err)
 }
+
+/// One package that does not install should not take down what the hardware needs.
+const PLATFORM_ONLY: &str = "Building a layer with only the packages for this platform.";
 
 /// After a change, the layer built ahead no longer has what was asked for.
 fn prepare_again() {
@@ -735,9 +774,14 @@ fn rebuild_if_stale() -> Result<()> {
         return Ok(());
     }
     let req = Request::load()?;
-    let base = deploy::base_id(None)?;
+    let base = deploy::base(None)?;
+    if req.is_empty() && base.platform.is_empty() {
+        deploy::not_stale();
+        return Ok(());
+    }
+    let for_image = |m: &Manifest| m.base_id == base.id && m.platform == base.platform;
     // Booted back into an image we already have a layer for?
-    if let Some(m) = generations()?.iter().find(|m| m.base_id == base && m.request == req) {
+    if let Some(m) = generations()?.iter().find(|m| for_image(m) && m.request == req) {
         return deploy::switch(Some(m.id), true);
     }
     // Packages and metadata are usually still cached, so this mostly works offline and early.
@@ -745,19 +789,29 @@ fn rebuild_if_stale() -> Result<()> {
     if let Err(e) = transact(req.clone(), &tx, Mode::Force) {
         eprintln!("rebuilding from the cache failed ({e:#}); waiting for the network");
         run(Command::new("systemctl").args(["start", "network-online.target"]))?;
-        transact(req, &Tx { cache_only: false, ..tx }, Mode::Force)?;
+        let tx = Tx { cache_only: false, ..tx };
+        let platform_only = !req.is_empty() && !base.platform.is_empty();
+        if let Err(e) = transact(req, &tx, Mode::Force) {
+            if platform_only && !merged_generation()?.as_ref().is_some_and(for_image) {
+                eprintln!("{PLATFORM_ONLY}");
+                apply(&Request::default(), &tx, Mode::Force)?;
+                deploy::still_stale()?;
+            }
+            // It has not got everything, so this is not over.
+            return Err(e);
+        }
     }
     Ok(())
 }
 
 fn rollback(to: Option<u64>, live: bool) -> Result<()> {
     let st = State::load()?;
-    let base = deploy::base_id(None)?;
+    let base = deploy::base(None)?.id;
     let target = match to {
         Some(id) => load_generation(id)?,
         None => generations()?
             .into_iter()
-            .find(|m| m.base_id == base && st.current.map_or(true, |c| m.id < c))
+            .find(|m| m.base_id == base && st.current.is_none_or(|c| m.id < c))
             .context("no older generation for this base image")?,
     };
     if target.base_id != base {
@@ -900,6 +954,17 @@ fn status(json: bool, verbose: bool) -> Result<()> {
         row("LayeredPackages", active(m.request.packages.clone()));
         row("LocalPackages", active(m.request.local.values().cloned().collect()));
         row("InactiveRequests", m.inactive.clone());
+        row("PlatformPackages", m.platform.sets.iter().map(platform::Set::name).collect());
+        row("PlatformFiles", m.platform.files.clone());
+        for n in &m.notes {
+            row("Note", vec![n.clone()]);
+        }
+        if live && cur && m.request != req {
+            row(
+                "Note",
+                vec!["not (all of) what was requested, see `journalctl -u '*-sysext-*'`".into()],
+            );
+        }
         row(
             "RemovedBasePackages",
             m.packages.removed.iter().map(|(k, v)| format!("{k}-{v}")).collect(),

@@ -1,6 +1,7 @@
 //! Builds a generation. Runs in a child process because it rearranges its own mounts.
 use crate::db::{self, package_name, Database, Pkgs};
 use crate::next::NextImage;
+use crate::platform::Platform;
 use crate::sandbox::{self, Image, Layout};
 use crate::solver::{self, Options, Solver};
 use crate::state::*;
@@ -46,6 +47,7 @@ pub fn main(work: &Path) -> Result<()> {
         None => Image::booted(&work.join("booted"))?,
     };
     let base_id = sandbox::base_id(&image)?;
+    let platform = Platform::load(&image)?;
     let (db, solver) = (db::host()?, solver::host()?);
     let l = sandbox::setup(work, solver.caches(), &image)?;
     db.stage(&image, &l)?;
@@ -63,22 +65,24 @@ pub fn main(work: &Path) -> Result<()> {
     };
     fs::create_dir_all(solver::CONFIG)?;
     solver.prepare(&o, &base_id).context("setting up the package manager")?;
+    // What the image has by itself is not installed again.
+    let in_image = |name: &String| db.provides(name);
+    let packages = r.packages.iter().map(|p| (p.clone(), p.clone()));
+    let local =
+        r.local.iter().map(|(name, f)| (name.clone(), format!("/var/lib/{}/local/{f}", tool())));
+    let (mut there, mut missing): (Vec<_>, Vec<_>) =
+        packages.chain(local).partition(|(name, _)| in_image(name));
+    let notes = platform.install(&job, db, solver).context("packages for the platform")?;
+    let base = db.installed()?;
+
     // An image update may have dropped the package on its own.
     let remove: Vec<_> = r.override_remove.iter().filter(|p| db.provides(p)).cloned().collect();
     let (files, names): (Vec<_>, Vec<_>) =
         r.override_replace.iter().cloned().partition(|s| s.starts_with('/'));
-    // What the image has by itself is not installed again.
-    let split = |requests: Vec<(String, String)>| -> (Vec<_>, Vec<_>) {
-        requests.into_iter().partition(|(name, _)| db.provides(name))
-    };
     let specs = |v: Vec<(String, String)>| v.into_iter().map(|(_, spec)| spec).collect::<Vec<_>>();
-    let packages = r.packages.iter().map(|p| (p.clone(), p.clone()));
-    let local =
-        r.local.iter().map(|(name, f)| (name.clone(), format!("/var/lib/{}/local/{f}", tool())));
-    let (there, mut missing) = split(packages.chain(local).collect());
 
     // What the image ships and nobody asked to change stays as it is.
-    let mut locked = before.clone();
+    let mut locked = base.clone();
     let mut removed = remove.is_empty();
     if !removed && !missing.is_empty() && names.is_empty() && files.is_empty() {
         let gone = db.with_dependents(&remove)?;
@@ -86,7 +90,7 @@ pub fn main(work: &Path) -> Result<()> {
         let gone: Vec<_> = gone.into_iter().collect();
         removed = match solver.swap(&o, &gone, &specs(missing.clone()), &locked) {
             // For example when a requested package brings a removed one back.
-            Err(e) if db.installed()? == before => {
+            Err(e) if db.installed()? == base => {
                 eprintln!("{e:#}; removing and installing separately");
                 false
             }
@@ -109,13 +113,12 @@ pub fn main(work: &Path) -> Result<()> {
         locked = db.installed()?;
     }
     // A package can be removed from the image and requested for the layer.
-    let (inactive, lost) = split(there);
-    missing.extend(lost);
+    missing.extend(there.iter().filter(|(name, _)| !in_image(name)).cloned());
+    there.retain(|(name, _)| in_image(name));
     if !missing.is_empty() {
         solver.install(&o, &specs(missing), &locked)?;
     }
-    let inactive =
-        inactive.into_iter().map(|(_, s)| s.rsplit("/local/").next().unwrap_or(&s).into());
+    let inactive = there.into_iter().map(|(_, s)| s.rsplit("/local/").next().unwrap_or(&s).into());
     let after = db.installed()?;
     for (k, v) in &locked {
         if after.get(k) != Some(v) && (after.contains_key(k) || !db.disappeared(k)) {
@@ -133,6 +136,8 @@ pub fn main(work: &Path) -> Result<()> {
         created: chrono::Utc::now().timestamp(),
         build: fs::read_to_string("/proc/sys/kernel/random/uuid")?.trim().into(),
         inactive: inactive.collect(),
+        notes,
+        platform,
         ..Default::default()
     };
     scan_usr(&l, &mut m, db)?;
@@ -218,6 +223,7 @@ fn skip_etc(rel: &str, db: &dyn Database) -> bool {
     matches!(rel, "ld.so.cache" | ".pwd.lock" | ".updated" | "mtab" | "resolv.conf" | "machine-id")
         || (rel.ends_with('-') && MERGED.contains(&&rel[..rel.len() - 1]))
         || db.is_leftover(rel)
+        || rel.contains(crate::platform::REPO)
 }
 
 /// Split what happened to /etc into new entries (stored with the generation), added lines

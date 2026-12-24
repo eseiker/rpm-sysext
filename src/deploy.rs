@@ -1,10 +1,12 @@
 //! Making a generation current: /etc transition, merging, and nudging running services.
 use crate::next::NextImage;
+use crate::platform::Platform;
 use crate::sandbox::Image;
 use crate::state::*;
 use crate::util::*;
 use crate::{etc, sandbox};
 use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -23,13 +25,21 @@ fn packaged() -> PathBuf {
     Path::new("/usr/libexec").join(tool())
 }
 
-/// Ask a child in its own mount namespace, since an extension may be merged right now.
-pub fn base_id(next: Option<&NextImage>) -> Result<String> {
-    let next = serde_json::to_string(&next)?;
-    Ok(output(Command::new(SELF).args(["internal", "base-id", &next]))?.trim().to_string())
+/// What an image says about the layers for it.
+#[derive(Serialize, Deserialize)]
+pub struct Base {
+    pub id: String,
+    pub platform: Platform,
 }
 
-pub fn print_base_id(next: &str) -> Result<()> {
+/// Ask a child in its own mount namespace, since an extension may be merged right now.
+pub fn base(next: Option<&NextImage>) -> Result<Base> {
+    let next = serde_json::to_string(&next)?;
+    let text = output(Command::new(SELF).args(["internal", "base", &next]))?;
+    serde_json::from_str(&text).context("identifying the base image")
+}
+
+pub fn print_base(next: &str) -> Result<()> {
     sandbox::enter_private_mounts()?;
     let image = match serde_json::from_str::<Option<NextImage>>(next)? {
         None => {
@@ -43,7 +53,8 @@ pub fn print_base_id(next: &str) -> Result<()> {
             Image::unpacked(n.mount(&work)?)
         }
     };
-    println!("{}", sandbox::base_id(&image)?);
+    let base = Base { id: sandbox::base_id(&image)?, platform: Platform::load(&image)? };
+    println!("{}", serde_json::to_string(&base)?);
     Ok(())
 }
 
@@ -108,7 +119,7 @@ pub fn switch(id: Option<u64>, live: bool) -> Result<()> {
         merged_now(merged.as_ref(), new.as_ref())?;
         follow_package();
     }
-    let _ = fs::remove_file(boot_flag());
+    not_stale();
     Ok(())
 }
 
@@ -289,24 +300,27 @@ fn start_units(m: &Manifest) -> Result<()> {
 /// After an image update or rollback this may be another generation, or none.
 pub fn boot_select() -> Result<()> {
     let st = State::load()?;
-    let base = base_id(None)?;
+    let base = base(None)?;
     let request = Request::load()?;
+    let wanted = !request.is_empty() || !base.platform.is_empty();
     let mut gens = generations()?;
-    gens.retain(|m| m.base_id == base);
-    let current = gens.iter().find(|m| Some(m.id) == st.current);
-    let exact = current.or_else(|| gens.iter().find(|m| m.request == request));
+    gens.retain(|m| m.base_id == base.id);
+    let fits = |m: &&Manifest| m.request == request && m.platform == base.platform;
+    let exact = gens.iter().filter(fits).find(|m| Some(m.id) == st.current);
+    let exact = exact.or_else(|| gens.iter().find(fits));
     // The request may have changed since this image last ran. Until the layer is rebuilt, the
     // latest one that fits the image beats having none.
-    let pick = if request.is_empty() { current } else { exact.or(gens.first()) };
+    let pick = if wanted { exact.or(gens.first()) } else { None };
     let id = pick.map(|m| m.id);
 
     if id != st.current {
         println!(
-            "using generation {} for base image {base}",
-            id.map_or("-".into(), |i| i.to_string())
+            "using generation {} for base image {}",
+            id.map_or("-".into(), |i| i.to_string()),
+            base.id
         );
     }
-    if pick.is_none() && !request.is_empty() {
+    if pick.is_none() && wanted {
         // Leave /etc alone, the rebuild takes it from here.
         point_to(None)?;
     } else if let Err(e) = switch(id, false) {
@@ -317,10 +331,12 @@ pub fn boot_select() -> Result<()> {
     }
     crate::db::host()?.expose(id.is_some())?;
     // Last, because `switch` clears it.
-    if exact.is_none() && !request.is_empty() {
-        fs::create_dir_all(boot_flag().parent().unwrap())?;
-        fs::write(boot_flag(), "")?;
-        println!("no layer with the requested packages for base image {base}; building one later");
+    if exact.is_none() && wanted {
+        still_stale()?;
+        println!(
+            "no layer with the wanted packages for base image {}; building one later",
+            base.id
+        );
     }
     Ok(())
 }
@@ -340,6 +356,17 @@ pub fn boot_units() -> Result<()> {
         try_run("systemctl", ["start".into(), "--no-block".into(), unit("rebuild.service")]);
     }
     Ok(())
+}
+
+/// The layer that is wanted is still to be built.
+pub fn still_stale() -> Result<()> {
+    fs::create_dir_all(boot_flag().parent().unwrap())?;
+    Ok(fs::write(boot_flag(), "")?)
+}
+
+/// The layer is what it should be, or there should be none.
+pub fn not_stale() {
+    let _ = fs::remove_file(boot_flag());
 }
 
 pub fn is_stale() -> bool {
