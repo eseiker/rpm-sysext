@@ -123,10 +123,12 @@ from a boot loader that starts stock images on its own kernel. As with systemd, 
   `status` shows the ones that are not.
 * `repo` tables are what dnf has in `yum.repos.d`. These repositories are used for the sets that
   name them, and nothing else. One with the same ID in `/etc/yum.repos.d` is used instead.
+  For Debian they have the fields of a `.sources` file, and `Priority` for a pin, which is what
+  takes packages from backports.
 
 If the packages that people asked for stop the build, there is still a layer with the ones for
 the platform, and the rest is tried again. `override remove` also works on these packages.
-`repo` is not there for Debian and Arch Linux yet.
+`repo` does not work on Arch Linux.
 
 ## For installers
 
