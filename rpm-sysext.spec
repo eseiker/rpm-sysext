@@ -20,7 +20,7 @@ Source0:        %{name}-%{version}.tar.gz
 Source1:        %{name}-%{version}-vendor.tar.gz
 
 ExclusiveArch:  x86_64 aarch64
-BuildRequires:  cargo >= 1.80
+BuildRequires:  cargo >= 1.85
 BuildRequires:  gcc
 # A copy of the program outlives image updates and rollbacks, so it cannot depend on the C
 # library of the image it was built for.

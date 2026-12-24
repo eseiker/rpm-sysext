@@ -1,5 +1,6 @@
 use super::{transaction, Options, Solver};
 use crate::db::{self, package_name, Pkgs};
+use crate::platform::Repo;
 use crate::util::*;
 use anyhow::{bail, Result};
 use std::path::Path;
@@ -54,12 +55,42 @@ impl Solver for Dnf {
         ["yum.repos.d/", "pki/rpm-gpg/", "dnf/", "yum/"].iter().any(|d| rel.starts_with(d))
     }
 
+    fn repo(&self, name: &str, id: &str, keys: &Repo) -> Result<Option<(String, String)>> {
+        for e in std::fs::read_dir("/etc/yum.repos.d").into_iter().flatten() {
+            let p = e?.path();
+            let known = |t: String| t.lines().any(|l| l.trim() == format!("[{id}]"));
+            if p.extension().is_some_and(|x| x == "repo")
+                && std::fs::read_to_string(&p).is_ok_and(known)
+            {
+                return Ok(None);
+            }
+        }
+        let mut text = format!("[{id}]\n");
+        let defaults = [("name", id), ("enabled", "0"), ("gpgcheck", "1")];
+        for (k, v) in defaults.into_iter().filter(|(k, _)| !keys.contains_key(*k)) {
+            text += &format!("{k}={v}\n");
+        }
+        for (k, v) in keys {
+            text += &format!("{k}={v}\n");
+        }
+        Ok(Some((format!("yum.repos.d/{name}.repo"), text)))
+    }
+
+    fn with_repos(&self, ids: &[String]) -> Vec<String> {
+        ids.iter().map(|id| format!("--enablerepo={id}")).collect()
+    }
+
     fn remove(&self, o: &Options, specs: &[String]) -> Result<()> {
         self.run("remove", o, &["--setopt=clean_requirements_on_remove=False".into()], specs)
     }
 
     fn update(&self, o: &Options, names: &[String]) -> Result<()> {
         self.run("upgrade", o, &[], names)
+    }
+
+    fn sync(&self, o: &Options, names: &[String]) -> Result<()> {
+        // Without it, dnf skips what does not fit and reports success.
+        self.run("distro-sync", o, &["--best".into()], names)
     }
 
     fn replace(&self, o: &Options, files: &[String]) -> Result<()> {

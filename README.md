@@ -82,6 +82,51 @@ and `/sys` and `/proc/sys` are read-only.
 `--enablerepo`, `--disablerepo` and `--setopt` are remembered for later rebuilds. So is
 `--option=OPTION`, which passes on any option of the package manager.
 
+## Packages for a platform
+
+What the hardware needs is best not left to a list that people edit. Files named `NAME.toml` in
+`sysext-packages.d` below `/usr/lib`, `/run` or `/etc` add packages to every layer, for example
+from a boot loader that starts stock images on its own kernel. As with systemd, the file in
+`/etc` wins over one with the same name in `/run`, that one over `/usr/lib`, and a link to
+`/dev/null` turns it off.
+
+    [[set]]
+    when = { arch = "aarch64", family = "el", version = "10" }
+    repos = ["epel"]
+    packages = ["speakersafetyd"]
+    optional = ["asahi-battery", "tiny-dfr"]
+    enable = ["speakersafetyd.service"]
+
+    [[set]]
+    when = { arch = "aarch64", family = "el", version = "10", installed = ["mesa-dri-drivers"] }
+    repos = ["copr"]
+    replace = ["mesa-*"]
+    expect = ["/usr/lib64/dri/asahi_dri.so"]
+
+    [repo.epel]
+    metalink = "https://mirrors.fedoraproject.org/metalink?repo=epel-$releasever&arch=$basearch"
+
+    [repo.copr]
+    baseurl = "https://example.com/epel-10-$basearch/"
+    gpgkey = "https://example.com/pubkey.gpg"
+    priority = 50
+
+* Every set that fits the image is used. `family` is `el`, `fedora`, `debian`, `arch`, or the `ID`
+  in os-release; `version` 10 also fits 10.3; `installed` lists packages the image has to have.
+* A set is **one unit**: if its `packages` do not install, it is left out, and `status` says so.
+  Every new build tries again. Of the `optional` ones, only those that fail are left out. What
+  the image already has stays as it is; use `replace` for another version.
+* `replace` takes these packages of the image from the repositories instead: from the ones that
+  dnf prefers (`priority`), even if they are older.
+* `enable` is for units without a preset. `expect` names files that should be there in the end;
+  `status` shows the ones that are not.
+* `repo` tables are what dnf has in `yum.repos.d`. These repositories are used for the sets that
+  name them, and nothing else. One with the same ID in `/etc/yum.repos.d` is used instead.
+
+If the packages that people asked for stop the build, there is still a layer with the ones for
+the platform, and the rest is tried again. `override remove` also works on these packages.
+`repo` is not there for Debian and Arch Linux yet.
+
 ## COPR
 
     sudo rpm-sysext install --copr OWNER/PROJECT PACKAGE

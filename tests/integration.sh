@@ -8,7 +8,7 @@
 set -euo pipefail
 
 image=$1 binary=$2 tool=rpm-sysext
-ENGINE_ARGS="${ENGINE_ARGS:-} --volume $(realpath "$3"):/rpm-sysext.rpm:ro"
+ENGINE_ARGS="${ENGINE_ARGS:-} --volume $(realpath "$3"):/rpm-sysext.rpm:ro --volume $(realpath "$(dirname "$3")")/repo:/platform-test:ro"
 # shellcheck source=tests/lib.sh
 . "$(dirname "$0")/lib.sh"
 box sh -c '. /etc/os-release; echo "$PRETTY_NAME, $(uname -m), $(getconf PAGESIZE) byte pages"'
@@ -151,6 +151,77 @@ rs install -y --copr "${COPR:-atim/lazygit}" "${COPR_PACKAGE:-lazygit}"
 ok "command -v ${COPR_PACKAGE:-lazygit}"
 rs uninstall -y "${COPR_PACKAGE:-lazygit}"
 rs copr remove "${COPR:-atim/lazygit}"
+
+step 'packages for the platform'
+cat >"${TMPDIR:-/tmp}/$name.toml" <<'EOF'
+[[set]]
+when = { family = "no-such-os" }
+packages = ["no-such-package"]
+
+[[set]]
+packages = ["words"]
+optional = ["no-such-package", "dos2unix"]
+expect = ["/usr/bin/dos2unix", "/usr/lib/no-such-file"]
+
+[[set]]
+when = { installed = ["no-such-package"] }
+packages = ["telnet"]
+
+[[set]]
+packages = ["whois", "no-such-package"]
+
+[[set]]
+when = { installed = ["nano"] }
+repos = ["platform-test"]
+packages = ["platform-test"]
+replace = ["nan*"]
+enable = ["platform-test.service"]
+
+[repo.platform-test]
+baseurl = "file:///platform-test"
+gpgcheck = 0
+priority = 50
+EOF
+ok 'mkdir -p /run/sysext-packages.d'
+$engine cp "${TMPDIR:-/tmp}/$name.toml" "$name:/run/sysext-packages.d/test.toml" || fail 'copying the file'
+rm "${TMPDIR:-/tmp}/$name.toml"
+reselect() { ok 'systemctl stop systemd-sysext && systemctl restart rpm-sysext-select && systemctl start systemd-sysext'; }
+rebuild='/var/lib/rpm-sysext/bin/rpm-sysext internal rebuild-if-stale'
+reselect
+ok 'test -e /run/rpm-sysext/stale && zsh -c true' # the layer from before until there is a new one
+ok "$rebuild"
+ok 'zsh -c true && rpm -q words dos2unix'
+no 'rpm -q whois'
+no 'rpm -q telnet'
+ok 'rpm -q platform-test && systemctl is-enabled platform-test && ! ls /etc/yum.repos.d | grep platform'
+ok 'timeout 20 sh -c "until systemctl is-active platform-test; do sleep 1; done"'
+[[ $(box rpm -q --qf '%{VERSION}' nano) == 0.1 ]] || fail 'nano is not from the repository for the platform'
+for note in 'without no-such-package' 'without whois no-such-package' 'no /usr/lib/no-such-file'; do
+    ok "rpm-sysext status | grep 'Note: $note'"
+done
+reselect
+no 'test -e /run/rpm-sysext/stale'
+rs install -y tmux
+ok 'tmux -V && rpm -q words'
+rs override remove -y words
+no 'rpm -q words'
+rs override reset -y words
+# What someone asked for does not install anymore, and there is no layer for this image yet.
+ok 'cp /var/lib/rpm-sysext/request.json /root/ &&
+    sed -i "s/\"tmux\"/\"no-such-package\"/" /var/lib/rpm-sysext/request.json &&
+    sed -i "s/\"base_id\": \"[0-9a-f]*\"/\"base_id\": \"0000000000000000\"/" /var/lib/rpm-sysext/generations/*/manifest.json'
+reselect
+no 'command -v zsh'
+no "$rebuild"
+ok 'rpm -q words dos2unix && test -e /run/rpm-sysext/stale && grep no-such-package /var/lib/rpm-sysext/request.json'
+no 'command -v zsh'
+ok 'mv /root/request.json /var/lib/rpm-sysext/'
+ok "$rebuild"
+ok 'zsh -c true && tmux -V && rpm -q words'
+ok 'mkdir -p /etc/sysext-packages.d && ln -s /dev/null /etc/sysext-packages.d/test.toml'
+rs uninstall -y tmux
+no 'rpm -q words'
+ok 'rm -r /etc/sysext-packages.d /run/sysext-packages.d'
 
 step 'reset leaves /etc as it was'
 rs reset -y
