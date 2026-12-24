@@ -49,6 +49,15 @@ fn split_spec(spec: &str) -> (&str, Option<&str>) {
     }
 }
 
+/// The service that a path in /etc belongs to: `init.d/cups`, `rc2.d/S01cups`
+fn init_script(name: &str) -> Option<&str> {
+    match name.split_once('/')? {
+        ("init.d", n) => Some(n),
+        (dir, n) if dir.starts_with("rc") && dir.ends_with(".d") => n.get(3..),
+        _ => None,
+    }
+}
+
 /// The packages that keep others from being removed: ` foo depends on bar.`
 fn dependents(text: &str) -> impl Iterator<Item = &str> {
     text.lines()
@@ -214,6 +223,18 @@ impl Database for Dpkg {
         (&[".dpkg-dist", ".dpkg-new", ".ucf-dist"], &[".dpkg-old", ".dpkg-tmp", ".ucf-old"])
     }
 
+    fn is_leftover(&self, name: &str) -> bool {
+        let (new, old) = self.copies();
+        if new.iter().chain(old).any(|s| name.ends_with(s)) {
+            return true;
+        }
+        // Init scripts next to a unit of the same name. When the system boots, systemd looks for
+        // scripts without a unit before the layer with the unit is there, and starts them, even
+        // if the unit is disabled.
+        init_script(name)
+            .is_some_and(|n| Path::new(&format!("/usr/lib/systemd/system/{n}.service")).exists())
+    }
+
     fn private_var(&self) -> &'static [&'static str] {
         &[
             "lib/dpkg",
@@ -234,6 +255,14 @@ mod tests {
         assert_eq!(super::split_spec("nano=8.4-1"), ("nano", Some("8.4-1")));
         assert_eq!(super::split_spec("nano/trixie-backports"), ("nano", None));
         assert_eq!(super::split_spec("libc6:arm64"), ("libc6:arm64", None));
+    }
+
+    #[test]
+    fn init_scripts() {
+        assert_eq!(super::init_script("init.d/cups"), Some("cups"));
+        assert_eq!(super::init_script("rc2.d/S01cups"), Some("cups"));
+        assert_eq!(super::init_script("rcS.d"), None);
+        assert_eq!(super::init_script("cups/cupsd.conf"), None);
     }
 
     #[test]
