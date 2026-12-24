@@ -156,8 +156,17 @@ fn merge_now(old: Option<&Manifest>, new: Option<&Manifest>) -> Result<()> {
         .map(|(u, _)| u.as_str())
         .filter(|u| !u.contains('@'))
         .collect();
-    if !updated.is_empty() {
-        try_run("systemctl", std::iter::once("try-restart").chain(updated));
+    // A socket refuses to restart while its service runs. The service comes back when something
+    // connects, or below if it is enabled.
+    let behind_socket = |u: &&str| {
+        u.strip_suffix(".service")
+            .is_some_and(|n| updated.contains(&format!("{n}.socket").as_str()))
+    };
+    let (services, others): (Vec<_>, Vec<_>) = updated.iter().copied().partition(behind_socket);
+    for (verb, units) in [("stop", services), ("try-restart", others)] {
+        if !units.is_empty() {
+            try_run("systemctl", std::iter::once(verb).chain(units));
+        }
     }
     start_units(new)
 }
@@ -207,10 +216,11 @@ fn start_units(m: &Manifest) -> Result<()> {
         }
     }
     if !start.is_empty() {
-        try_run(
-            "systemctl",
-            ["start", "--no-block"].into_iter().chain(start.iter().map(|s| s.as_str())),
-        );
+        // A socket refuses to start once its service runs. Queued first, it also goes first.
+        let (sockets, others): (Vec<_>, Vec<_>) =
+            start.iter().partition(|u| u.ends_with(".socket"));
+        let units = sockets.into_iter().chain(others).map(|s| s.as_str());
+        try_run("systemctl", ["start", "--no-block"].into_iter().chain(units));
     }
     Ok(())
 }
