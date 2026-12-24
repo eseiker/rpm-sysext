@@ -50,6 +50,30 @@ impl NextImage {
         Ok(None)
     }
 
+    /// Runs `bootc upgrade` and calls `ready` before the new image may boot. If that fails, the
+    /// image stays where it is, unused. False if there is no new image.
+    pub fn upgrade(ready: impl FnOnce(Self) -> Result<()>) -> Result<bool> {
+        let bootc = |args: &[&str]| run(Command::new("bootc").arg("upgrade").args(args));
+        let help = output(Command::new("bootc").args(["upgrade", "--help"]))?;
+        let hold = help.contains("--download-only") && help.contains("--from-downloaded");
+        if !hold {
+            eprintln!("warning: this bootc cannot hold an update back until its layer is built");
+        }
+        bootc(if hold { &["--download-only"] } else { &[] })?;
+        let Some(next) = Self::staged()? else { return Ok(false) };
+        ready(next).with_context(|| match hold {
+            true => {
+                "the new image is downloaded, but not used without its layer; try again, or use it \
+                 anyway with `bootc upgrade --from-downloaded`"
+            }
+            false => "the new image has no layer yet",
+        })?;
+        if hold {
+            bootc(&["--from-downloaded"])?;
+        }
+        Ok(true)
+    }
+
     /// Make the root of the image available read-only below `work`. Call this in a private
     /// mount namespace.
     pub fn mount(&self, work: &Path) -> Result<PathBuf> {

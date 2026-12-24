@@ -106,7 +106,7 @@ enum Cmd {
         /// Only report whether updates are available (exit code 77 if there are none)
         #[arg(long)]
         check: bool,
-        /// Run `bootc upgrade` first. With a new image, build the layer for that one
+        /// Run `bootc upgrade` first. A new image is only used once its layer is built
         #[arg(long)]
         bootc: bool,
         #[command(flatten)]
@@ -350,13 +350,9 @@ fn privileged(cmd: Cmd) -> Result<()> {
             transact(r, &tx, Mode::Change)
         }
         Cmd::Upgrade { check, bootc, tx } => {
-            if bootc {
-                run(Command::new("bootc").arg("upgrade"))?;
-                if let Some(next) = NextImage::staged()? {
-                    prepare(next)?;
-                    println!("Reboot to use the new image.");
-                    return Ok(());
-                }
+            if bootc && NextImage::upgrade(prepare)? {
+                println!("Reboot to use the new image.");
+                return Ok(());
             }
             let tx = if check { Tx { dry_run: true, ..tx } } else { tx };
             transact(r, &tx, if check { Mode::Check } else { Mode::Upgrade })
