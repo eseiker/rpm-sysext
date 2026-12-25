@@ -330,6 +330,7 @@ fn privileged(cmd: Cmd) -> Result<()> {
             ("take-over", _) => deploy::take_over(),
             ("label", Some(var)) => offline::label(var),
             ("rebuild-if-stale", _) => rebuild_if_stale(),
+            ("finish", _) => finish(),
             _ => bail!("unknown internal command"),
         };
     }
@@ -364,19 +365,8 @@ fn privileged(cmd: Cmd) -> Result<()> {
             let tx = if check { Tx { dry_run: true, ..tx } } else { tx };
             transact(r, &tx, if check { Mode::Check } else { Mode::Upgrade })
         }
-        Cmd::Prepare { root } => {
-            let next = match root {
-                Some(p) => Some(NextImage::Tree(fs::canonicalize(p)?)),
-                None => NextImage::staged()?,
-            };
-            match next {
-                Some(n) => prepare(n),
-                None => {
-                    println!("No new image is staged.");
-                    Ok(())
-                }
-            }
-        }
+        Cmd::Prepare { root: Some(p) } => prepare(NextImage::Tree(fs::canonicalize(p)?)),
+        Cmd::Prepare { root: None } => prepare_staged(),
         Cmd::Rebuild { tx } => transact(r, &tx, Mode::Force),
         Cmd::Override { cmd } => match cmd {
             OverrideCmd::Remove { packages, install, tx } => {
@@ -772,6 +762,51 @@ fn prepare(next: NextImage) -> Result<()> {
     failed.map_or(Ok(()), Err)
 }
 
+/// Which staged image has no layer because building one failed.
+fn failed_flag() -> PathBuf {
+    Path::new("/run").join(tool()).join("prepare-failed")
+}
+
+fn prepare_staged() -> Result<()> {
+    let Some(mut next) = NextImage::staged()? else {
+        println!("No new image is staged.");
+        return Ok(());
+    };
+    loop {
+        let done = prepare(next.clone());
+        // Another one may have been staged meanwhile. systemd does not watch the path while the
+        // service that it starts is running.
+        match NextImage::staged()? {
+            Some(n) if n != next => next = n,
+            _ => {
+                let flag = failed_flag();
+                fs::create_dir_all(flag.parent().unwrap())?;
+                match done {
+                    Ok(()) if flag.exists() => fs::remove_file(flag)?,
+                    Ok(()) => {}
+                    Err(_) => write_json(&flag, &next)?,
+                }
+                return done;
+            }
+        }
+    }
+}
+
+/// Runs when the system goes down, in case that comes before the layer for the next image is
+/// ready. What failed before is not worth the wait.
+fn finish() -> Result<()> {
+    let state = Command::new("systemctl").arg("is-system-running").output()?;
+    if state.stdout.trim_ascii() != b"stopping" || !next::is_staged() {
+        return Ok(());
+    }
+    let _lock = lock()?;
+    if NextImage::staged()? == read_json(&failed_flag())? {
+        println!("No layer for the next image, building it failed before.");
+        return Ok(());
+    }
+    prepare_staged()
+}
+
 /// One package that does not install should not take down what the hardware needs.
 const PLATFORM_ONLY: &str = "Building a layer with only the packages for this platform.";
 
@@ -794,6 +829,15 @@ fn rebuild_if_stale() -> Result<()> {
     if !deploy::is_stale() {
         return Ok(());
     }
+    let late = merged_generation()?.is_none();
+    let done = rebuild();
+    if late {
+        deploy::renew_login_screen().unwrap_or_else(|e| eprintln!("warning: {e:#}"));
+    }
+    done
+}
+
+fn rebuild() -> Result<()> {
     let req = Request::load()?;
     let base = deploy::base(None)?;
     if req.is_empty() && base.platform.is_empty() {
@@ -944,7 +988,13 @@ fn status(json: bool, verbose: bool) -> Result<()> {
     }
     println!(
         "State: {}",
-        if deploy::is_stale() { "layer needs a rebuild for this base image" } else { "idle" }
+        if deploy::is_stale() {
+            "layer needs a rebuild for this base image"
+        } else if deploy::is_preparing() {
+            "building the layer for the next image"
+        } else {
+            "idle"
+        }
     );
     if gens.is_empty() {
         println!("No layers. Use `{} install PACKAGE`.", tool());

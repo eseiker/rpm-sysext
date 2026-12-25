@@ -409,6 +409,25 @@ pub fn boot_units() -> Result<()> {
     Ok(())
 }
 
+/// A layer that is late may bring other versions of what the login screen already uses, such as
+/// the graphics drivers. As long as nobody has logged in, starting that again does not hurt.
+pub fn renew_login_screen() -> Result<()> {
+    let loginctl = |args: &[&str]| output(Command::new("loginctl").args(args));
+    if !merged_generation()?.is_some_and(|m| !m.packages.changed.is_empty()) {
+        return Ok(());
+    }
+    for line in loginctl(&["list-sessions", "--no-legend"])?.lines() {
+        let Some(id) = line.split_whitespace().next() else { continue };
+        let get = |p| loginctl(&["show-session", id, "--value", "-p", p]).unwrap_or_default();
+        if get("Class").starts_with("user") && !get("Seat").trim().is_empty() {
+            println!("Log out and in again to use the new layer everywhere.");
+            return Ok(());
+        }
+    }
+    try_run("systemctl", ["try-restart", "display-manager.service"]);
+    Ok(())
+}
+
 /// The layer that is wanted is still to be built.
 pub fn still_stale() -> Result<()> {
     fs::create_dir_all(boot_flag().parent().unwrap())?;
@@ -495,28 +514,36 @@ pub fn take_over() -> Result<()> {
     run(Command::new("systemctl")
         .args(["enable", "--quiet", "systemd-sysext.service"])
         .args(ENABLED.map(unit)))?;
-    run(Command::new("systemctl").arg("start").arg(unit("prepare.path")))
+    run(Command::new("systemctl").arg("start").args(RUNNING.map(unit)))
 }
 
-const UNITS: [(&str, &str); 5] = [
+const UNITS: [(&str, &str); 6] = [
     ("select.service", include_str!("../units/select.service")),
     ("units.service", include_str!("../units/units.service")),
     ("rebuild.service", include_str!("../units/rebuild.service")),
     ("prepare.service", include_str!("../units/prepare.service")),
     ("prepare.path", include_str!("../units/prepare.path")),
+    ("finish.service", include_str!("../units/finish.service")),
 ];
-const ENABLED: [&str; 3] = ["select.service", "units.service", "prepare.path"];
+const ENABLED: [&str; 4] = ["select.service", "units.service", "prepare.path", "finish.service"];
+/// The enabled ones that also matter before the next boot.
+const RUNNING: [&str; 2] = ["prepare.path", "finish.service"];
 
 /// One of our own units.
 pub fn unit(name: &str) -> String {
     format!("{}-{name}", tool())
 }
 
+pub fn is_preparing() -> bool {
+    let state = Command::new("systemctl").args(["is-active", &unit("prepare.service")]).output();
+    state.is_ok_and(|o| o.stdout.trim_ascii() == b"activating")
+}
+
 pub fn self_uninstall() -> Result<()> {
     switch(None, true)?;
     Request::default().save()?;
     try_run("systemctl", ["disable".to_string()].into_iter().chain(ENABLED.map(unit)));
-    try_run("systemctl", ["stop".to_string(), unit("prepare.path")]);
+    try_run("systemctl", ["stop".to_string()].into_iter().chain(RUNNING.map(unit)));
     for (name, _) in UNITS {
         let _ = fs::remove_file(format!("/etc/systemd/system/{}", unit(name)));
     }
