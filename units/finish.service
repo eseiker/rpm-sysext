@@ -1,0 +1,17 @@
+[Unit]
+Description=Finish the @TOOL@ layer for the staged image
+# Stopping goes the other way round: this is done before the network goes, and before the staged
+# image is put in place.
+After=network.target network-online.target NetworkManager.service systemd-networkd.service systemd-resolved.service
+After=ostree-finalize-staged.service bootc-finalize-staged.service bootc-finalize-staged-hold.service
+After=local-fs.target systemd-sysext.service @TOOL@-prepare.service
+ConditionPathExists=/var/lib/@TOOL@/bin/@TOOL@
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStop=/var/lib/@TOOL@/bin/@TOOL@ internal finish
+TimeoutStopSec=10min
+
+[Install]
+WantedBy=multi-user.target

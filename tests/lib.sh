@@ -57,7 +57,7 @@ started() {
 boot() {
     printf 'boot %s\n' "${1:-the original image}"
     box sh -c "echo '${1:-}' >/var/boot"
-    $engine restart --time 60 "$name" >/dev/null
+    $engine restart --time 300 "$name" >/dev/null
     started
 }
 

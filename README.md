@@ -57,7 +57,10 @@ and `/sys` and `/proc/sys` are read-only.
   in the background if you changed packages in between.
 * **Image updates bring their layer along.** When bootc has staged a new image, however that
   was started, a layer for it is built in the background, on top of the staged files. It is
-  there from the first boot. `status` shows it as "for the next image".
+  there from the first boot. `status` shows it as "for the next image". If the system restarts
+  before it is done, shutting down takes until then, for ten minutes at most. If it cannot be
+  built, for example without a network, it is built after the restart. The login screen starts
+  again then if the layer has other versions of base packages and nobody has logged in.
 * **/etc is a three-way merge.** Files you edited or deleted stay that way. Unmodified files
   disappear with their package. Users, groups and login shells are added and never removed.
 * **/var is only added to**, never changed or cleaned.

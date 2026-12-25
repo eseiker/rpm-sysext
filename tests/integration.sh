@@ -170,6 +170,20 @@ ok 'zsh -c true && command -v dos2unix'
 # The socket was up before the new layer was put in place.
 ok 'new=$(stat -c %Y /var/lib/extensions/rpm-sysext /var/lib/extensions/rpm-sysext.raw 2>/dev/null)
     up=$(date -d "$(systemctl show -P ActiveEnterTimestamp pcscd.socket)" +%s) && test "$up" -lt "$new"'
+# bootc stages an image, and the system restarts at once.
+box sh -c 'mkdir -p /run/bin && printf %s "$1" >/run/bin/bootc && chmod +x /run/bin/bootc' sh '#!/bin/sh
+echo "{\"status\":{\"staged\":{\"ostree\":{\"checksum\":\"next\",\"deploySerial\":0}}}}"
+'
+ok 'systemctl set-environment "PATH=/run/bin:$PATH"
+    mkdir -p /sysroot/ostree/deploy/default/deploy /run/ostree
+    ln -s /var/next /sysroot/ostree/deploy/default/deploy/next.0
+    touch /run/ostree/staged-deployment'
+boot /var/next
+complete
+no 'rpm -q nano'
+ok 'command -v dos2unix'
+boot
+complete
 rs uninstall -y words dos2unix
 ok 'rm -rf /var/next'
 
@@ -224,6 +238,16 @@ no 'rpm -q telnet'
 ok 'rpm -q platform-test && systemctl is-enabled platform-test && ! ls /etc/yum.repos.d | grep platform'
 ok 'timeout 20 sh -c "until systemctl is-active platform-test; do sleep 1; done"'
 [[ $(box rpm -q --qf '%{VERSION}' nano) == 0.1 ]] || fail 'nano is not from the repository for the platform'
+# The same without a layer from before: programs that run already have the files of the image.
+ok 'printf "[Service]\nExecStart=sleep infinity\n" >/run/systemd/system/display-manager.service
+    systemctl daemon-reload && systemctl start display-manager'
+screen=$(box systemctl show -P InvocationID display-manager)
+ok 'sed -i "s/\"base_id\": \"[0-9a-f]*\"/\"base_id\": \"0000000000000000\"/" /var/lib/rpm-sysext/generations/*/manifest.json'
+reselect
+no 'command -v zsh'
+ok "$rebuild"
+[[ $(box rpm -q --qf '%{VERSION}' nano) == 0.1 ]] || fail 'the layer did not come back'
+[[ $(box systemctl show -P InvocationID display-manager) != "$screen" ]] || fail 'the login screen is the old one'
 for note in 'without no-such-package' 'without whois no-such-package' 'no /usr/lib/no-such-file'; do
     ok "rpm-sysext status | grep 'Note: $note'"
 done
