@@ -77,6 +77,31 @@ if [[ $kind == pacman ]]; then
     ok 'mv /root/mirrorlist /etc/pacman.d/'
 fi
 
+step 'kernel modules for a kernel that is not in the image'
+case $kind in
+pacman)
+    # The hook for DKMS looks for this directory, which only the kernel itself brings.
+    rs install -y linux-lts-headers
+    ok 'cd /usr/lib/modules/*-lts && mkdir -p "/root/p$PWD/kernel" && touch "/root/p$PWD/kernel/none" && cd /root/p &&
+        printf "pkgname = kernel-dir\npkgver = 1-1\narch = any\nsize = 0\n" >.PKGINFO &&
+        tar --zstd -cf ../kernel-dir-1-1-any.pkg.tar.zst .PKGINFO usr'
+    rs install -y /root/kernel-dir-1-1-any.pkg.tar.zst
+    headers='linux-lts-headers kernel-dir'
+    rs install -y v4l2loopback-dkms
+    ;;
+dpkg)
+    headers=linux-headers-rt-$(box dpkg --print-architecture)
+    rs install -y "$headers" v4l2loopback-dkms
+    ;;
+esac
+built=$(box sh -c 'ls /usr/lib/modules/*/updates/dkms/v4l2loopback.ko*' 2>&1) ||
+    fail "no module: $(grep -iE 'dkms|headers|error|kernel' <<<"$out" | tail -n 25)"
+ok "modinfo -F vermagic $built | grep -F \"$(cut -d/ -f5 <<<"$built") \""
+no "ls ${built%/updates/*}/initramfs.img"
+# shellcheck disable=SC2086
+rs uninstall -y $headers v4l2loopback-dkms
+no "ls $built"
+
 step 'packages for the platform'
 ok 'mkdir -p /etc/sysext-packages.d'
 box sh -c 'printf %s "$1" >/etc/sysext-packages.d/test.toml' sh '
