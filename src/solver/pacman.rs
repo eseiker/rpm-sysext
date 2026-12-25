@@ -3,7 +3,7 @@
 //! this installs what the repositories had when the image was made: the image brings the sync
 //! databases of that moment, or else the Arch Linux Archive has them, and the archive keeps the
 //! package files. New versions come with new images.
-use super::{transaction, Options, Solver, CONFIG};
+use super::{transaction, Change, Options, Solver, CONFIG};
 use crate::db::Pkgs;
 use crate::sandbox::bind;
 use crate::util::*;
@@ -194,6 +194,14 @@ impl Solver for Pacman {
             self.run("Installing", "-S", &o, &names)?;
         }
         Ok(())
+    }
+
+    fn change(&self, o: &Options, c: &Change, locked: &Pkgs) -> Result<bool> {
+        if !c.gone.is_empty() || c.specs.iter().any(|s| s.starts_with('/')) {
+            return Ok(false);
+        }
+        self.install(o, &[&c.sync[..], &c.specs].concat(), locked)?;
+        Ok(true)
     }
 
     fn query(&self, verb: &'static str) -> Option<Vec<&'static str>> {

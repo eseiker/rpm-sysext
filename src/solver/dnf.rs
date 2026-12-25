@@ -1,10 +1,10 @@
-use super::{transaction, Options, Solver};
+use super::{transaction, Change, Options, Solver};
 use crate::db::{self, package_name, Pkgs};
 use crate::platform::Repo;
 use crate::util::*;
 use anyhow::{bail, Result};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 /// dnf 4 and dnf 5 agree on everything we need.
 pub struct Dnf {
@@ -33,14 +33,24 @@ impl Dnf {
         args: &[String],
     ) -> Result<()> {
         let mut options = vec!["-y".to_string(), "--setopt=keepcache=True".into()];
-        if o.refresh {
-            options.push("--refresh".into());
-        }
         if o.cache_only {
             options.push("--cacheonly".into());
         }
         options.extend(o.extra.iter().chain(extra).cloned());
         transaction(what, &[self.program, verb], &options, args)
+    }
+
+    /// The names of the packages that the repositories have for these.
+    fn find(&self, o: &Options, specs: &[String]) -> Result<String> {
+        let file = "/tmp/rpm-sysext.found";
+        let mut c = Command::new("/bin/sh");
+        c.args(["-c", &format!("exec \"$@\" >{file}"), "sh", self.program, "-y", "repoquery"]);
+        if o.cache_only {
+            c.arg("--cacheonly");
+        }
+        c.args(&o.extra).args(["--qf", "%{name}", "--"]).args(specs);
+        run_step("Looking for packages", c)?;
+        Ok(std::fs::read_to_string(file)?)
     }
 
     /// Hide other versions of what the image has from the solver, so that it picks versions
@@ -67,6 +77,16 @@ impl Solver for Dnf {
 
     fn is_repo_config(&self, rel: &str) -> bool {
         ["yum.repos.d/", "pki/rpm-gpg/", "dnf/", "yum/"].iter().any(|d| rel.starts_with(d))
+    }
+
+    fn prepare(&self, o: &Options, _base_id: &str) -> Result<()> {
+        if o.refresh {
+            // Unlike with `--refresh`, only the first one of several transactions asks again.
+            let mut c = Command::new(self.program);
+            c.args(["clean", "expire-cache"]).stdout(Stdio::null());
+            run(&mut c)?;
+        }
+        Ok(())
     }
 
     fn repo(&self, name: &str, id: &str, keys: &Repo) -> Result<Vec<(String, String)>> {
@@ -121,41 +141,69 @@ impl Solver for Dnf {
         self.run("Installing", "install", o, &[Self::lock(locked)], specs)
     }
 
-    fn swap(&self, o: &Options, gone: &[String], specs: &[String], locked: &Pkgs) -> Result<bool> {
-        let extra = ["--setopt=clean_requirements_on_remove=False".into(), Self::lock(locked)];
-        let what = sentence("Removing", gone) + &sentence(", installing", specs);
+    fn change(&self, o: &Options, c: &Change, locked: &Pkgs) -> Result<bool> {
+        let Change { sync, gone, specs } = c;
+        if sync.is_empty() && gone.is_empty() {
+            self.install(o, specs, locked)?;
+            return Ok(true);
+        }
+        let mut extra =
+            vec!["--setopt=clean_requirements_on_remove=False".into(), Self::lock(locked)];
+        let parts = [("updating", sync), ("removing", gone), ("installing", specs)];
+        let parts = parts.iter().filter(|(_, names)| !names.is_empty());
+        let mut what =
+            parts.map(|(verb, names)| sentence(verb, names)).collect::<Vec<_>>().join(", ");
+        what[..1].make_ascii_uppercase();
         if self.program == "dnf5" {
             let known = Command::new("dnf5").args(["do", "--help"]).output()?.status.success();
-            if known {
-                let mut args = vec!["--action=remove".to_string()];
-                args.extend(gone.iter().cloned());
-                args.push("--action=install".into());
-                args.extend(specs.iter().cloned());
-                self.run_raw(&what, "do", o, &extra, &args)?;
+            // It has no action that goes back to an older version if a repository prefers that.
+            if !known || !sync.is_empty() {
+                return Ok(false);
             }
-            return Ok(known);
+            let mut args = vec!["--action=remove".to_string()];
+            args.extend(gone.iter().cloned());
+            args.push("--action=install".into());
+            args.extend(specs.iter().cloned());
+            self.run_raw(&what, "do", o, &extra, &args)?;
+            return Ok(true);
         }
 
-        // The shell of dnf 4 can do it, but reports success whatever happens. Only use it for
-        // requests that are easy to verify, which leaves out groups and patterns.
+        // The shell of dnf 4 can do it, but goes on without what it does not find, and reports
+        // success whatever happens. So look for everything first, and check the result.
+        let db = db::host()?;
+        let is_file = |s: &str| db.is_package_file(s) && Path::new(s).exists();
         let plain = |s: &String| {
             !s.starts_with(['@', '-', '#'])
                 && s.chars().all(|c| c.is_ascii_alphanumeric() || "/._+-:~^".contains(c))
         };
-        if !gone.iter().chain(specs).all(plain) {
+        if !sync.iter().chain(gone).chain(specs).all(plain) {
             return Ok(false);
         }
-        let script = "/tmp/rpm-sysext.dnf";
-        let lines = format!("remove {}\ninstall {}\nrun\n", gone.join(" "), specs.join(" "));
-        std::fs::write(script, lines)?;
-        self.run_raw(&what, "shell", o, &extra, &["--".into(), script.into()])?;
-        let db = db::host()?;
+        let (files, names): (Vec<_>, Vec<_>) = specs.iter().cloned().partition(|s| is_file(s));
+        if !names.is_empty() {
+            let found = self.find(o, &names)?;
+            if let Some(s) = names.iter().find(|s| !found.lines().any(|l| l == *s)) {
+                eprintln!("note: no package is called {s}");
+                return Ok(false);
+            }
+        }
+        if !sync.is_empty() {
+            extra.push("--best".into());
+        }
+        // It only takes files as long as there is nothing else to do.
+        let lines =
+            [("install", &files), ("distro-sync", sync), ("remove", gone), ("install", &names)];
+        let lines = lines.iter().filter(|(_, names)| !names.is_empty());
+        let script: String = lines.map(|(c, names)| format!("{c} {}\n", names.join(" "))).collect();
+        let file = "/tmp/rpm-sysext.dnf";
+        std::fs::write(file, script + "run\n")?;
+        self.run_raw(&what, "shell", o, &extra, &["--".into(), file.into()])?;
         if let Some(k) = db.installed()?.keys().find(|k| gone.iter().any(|g| g == package_name(k)))
         {
             bail!("dnf did not remove {k}");
         }
         for s in specs {
-            let there = match db.is_package_file(s) && Path::new(s).exists() {
+            let there = match is_file(s) {
                 true => db.provides(&db.identify(Path::new(s))?.0),
                 false => db.provides(s),
             };

@@ -1,9 +1,10 @@
 //! What the platform (the hardware, or whoever boots this system) wants in the layer, next to what
 //! was asked for by hand: files below `sysext-packages.d`, described in the README.
 use crate::build::Job;
-use crate::db::{package_name, Database};
+use crate::db::{check_locked, package_name, Database};
 use crate::sandbox::Image;
-use crate::solver::{Options, Solver};
+use crate::solver::{Change, Options, Solver};
+use crate::state::Request;
 use crate::util::*;
 use anyhow::{bail, Context, Error, Result};
 use serde::{Deserialize, Serialize};
@@ -40,7 +41,6 @@ impl PartialEq for Platform {
 #[serde(default)]
 pub struct Set {
     pub when: When,
-    /// Only used for this set.
     pub repos: Vec<String>,
     pub packages: Vec<String>,
     /// Left out one by one if they cannot be installed.
@@ -201,57 +201,191 @@ impl Platform {
         Ok(Platform { files: Vec::new(), sets, repos })
     }
 
-    /// Runs in the build, before anything else changes the image. Returns what did not work.
-    pub fn install(
-        &self,
-        job: &Job,
-        db: &dyn Database,
-        solver: &dyn Solver,
-    ) -> Result<Vec<String>> {
-        let mut notes = Vec::new();
-        let sets: Vec<_> =
-            self.sets.iter().filter(|s| s.when.installed.iter().all(|p| db.provides(p))).collect();
-        for set in sets {
-            let was = db.installed()?;
-            let mut files = Vec::new();
-            let mut failed = Vec::new();
-            let done = self
-                .add_repos(set, solver, &mut files)
-                .and_then(|()| install_set(set, job, db, solver, &mut notes, &mut failed));
-            for f in files {
-                let _ = fs::remove_file(f);
-            }
-            if let Err(e) = done {
-                // Some of it may be there, from an earlier transaction than the one that failed.
-                let partly = if db.installed()? == was { "" } else { "parts of " };
-                failed.push((format!("{partly}{}", set.name()), e));
-            }
-            for (what, e) in failed {
-                if job.cache_only {
-                    return Err(e);
-                }
-                // Without a network, nothing says that it would not work later. The whole build
-                // fails then, and is tried again.
-                solver.online().with_context(|| format!("{e:#}"))?;
-                eprintln!("warning: without {what}: {e:#}");
-                notes.push(format!("without {what}"));
-            }
-        }
-        Ok(notes)
+    /// The sets for what is installed. To be called before anything changes the image.
+    pub fn sets(&self, db: &dyn Database) -> Vec<&Set> {
+        self.sets.iter().filter(|s| s.when.installed.iter().all(|p| db.provides(p))).collect()
+    }
+}
+
+/// The repositories of sets, set up in the sandbox for as long as the build needs them.
+pub struct Repos<'a> {
+    platform: &'a Platform,
+    solver: &'a dyn Solver,
+    /// By ID, the files that define them.
+    files: BTreeMap<String, Vec<PathBuf>>,
+}
+
+impl<'a> Repos<'a> {
+    pub fn new(platform: &'a Platform, solver: &'a dyn Solver) -> Self {
+        Repos { platform, solver, files: BTreeMap::new() }
     }
 
-    fn add_repos(&self, set: &Set, solver: &dyn Solver, files: &mut Vec<PathBuf>) -> Result<()> {
-        for id in &set.repos {
-            let Some(keys) = self.repos.get(id) else { continue };
-            for (rel, text) in solver.repo(&format!("sysext-platform-{id}"), id, keys)? {
+    /// Returns the ones that are new.
+    fn add(&mut self, set: &Set) -> Result<Vec<String>> {
+        let new = set.repos.iter().filter(|id| !self.files.contains_key(*id));
+        let new: Vec<_> = new.cloned().collect();
+        for id in &new {
+            let files = self.files.entry(id.clone()).or_default();
+            let Some(keys) = self.platform.repos.get(id) else { continue };
+            for (rel, text) in self.solver.repo(&format!("sysext-platform-{id}"), id, keys)? {
                 let p = Path::new("/etc").join(rel);
                 fs::create_dir_all(p.parent().unwrap())?;
                 fs::write(&p, text)?;
                 files.push(p);
             }
         }
-        Ok(())
+        Ok(new)
     }
+
+    fn remove(&mut self, ids: &[String]) {
+        for f in ids.iter().filter_map(|id| self.files.remove(id)).flatten() {
+            let _ = fs::remove_file(f);
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.remove(&self.files.keys().cloned().collect::<Vec<_>>());
+    }
+
+    /// With these repositories next to what `o` has.
+    pub fn options(&self, o: &Options) -> Options {
+        let ids: Vec<_> = self.files.keys().cloned().collect();
+        Options { extra: [self.solver.with_repos(&ids), o.extra.clone()].concat(), ..*o }
+    }
+}
+
+/// What a set comes down to on this image.
+struct Wanted {
+    replace: Vec<String>,
+    packages: Vec<String>,
+    optional: Vec<String>,
+}
+
+impl Set {
+    fn wanted(&self, request: &Request, db: &dyn Database) -> Result<Wanted> {
+        let installed = db.installed()?;
+        let names = installed.keys().map(|k| package_name(k));
+        let replace = names.filter(|n| self.replace.iter().any(|p| glob(p, n)));
+        // The person at the machine has the last word.
+        let not = &request.override_remove;
+        let missing = |v: &[String]| -> Vec<String> {
+            v.iter().filter(|p| !not.contains(p) && !db.provides(p)).cloned().collect()
+        };
+        Ok(Wanted {
+            replace: replace.map(str::to_string).collect(),
+            packages: missing(&self.packages),
+            optional: missing(&self.optional),
+        })
+    }
+
+    /// What is left to do when the packages are there.
+    fn finish(&self, db: &dyn Database, notes: &mut Vec<String>) {
+        for u in self.enable.iter().filter(|_| !self.packages.iter().any(|p| !db.provides(p))) {
+            // The same as in a scriptlet: only the links are made.
+            let mut c = Command::new("systemctl");
+            c.args(["enable", u]).env("SYSTEMD_OFFLINE", "1");
+            if run_step(&format!("Enabling {u}"), c).is_err() {
+                notes.push(format!("{u} not enabled"));
+            }
+        }
+        for p in self.expect.iter().filter(|p| !Path::new(p).exists()) {
+            eprintln!("warning: {p} is expected on this platform, and not there");
+            notes.push(format!("no {p}"));
+        }
+    }
+}
+
+/// The sets, what people want gone and what they want to have, in one transaction. Returns notes, or
+/// None if something is left to do because that did not work or there is only one thing anyway.
+pub fn install_at_once(
+    sets: &[&Set],
+    remove: &[String],
+    specs: &[String],
+    job: &Job,
+    db: &dyn Database,
+    solver: &dyn Solver,
+    repos: &mut Repos,
+) -> Result<Option<Vec<String>>> {
+    let mut c = Change::default();
+    let mut parts = usize::from(!remove.is_empty()) + usize::from(!specs.is_empty());
+    if !remove.is_empty() {
+        c.gone.extend(db.with_dependents(remove)?);
+    }
+    for s in sets {
+        let w = s.wanted(&job.request, db)?;
+        let packages = [w.packages, w.optional].concat();
+        parts += usize::from(!w.replace.is_empty()) + usize::from(!packages.is_empty());
+        c.sync.extend(w.replace);
+        c.specs.extend(packages);
+    }
+    c.specs.extend(specs.iter().cloned());
+    c.sync.retain(|p| !c.gone.contains(p));
+    for v in [&mut c.sync, &mut c.specs] {
+        v.sort();
+        v.dedup();
+    }
+    if parts < 2 {
+        return Ok(None);
+    }
+
+    let mut locked = db.installed()?;
+    locked
+        .retain(|k, _| ![&c.sync, &c.gone].iter().any(|v| v.iter().any(|n| n == package_name(k))));
+    let mut all = || {
+        for s in sets {
+            repos.add(s)?;
+        }
+        let o = repos.options(&job.options());
+        if !repos.files.is_empty() {
+            solver.repos_added(&o)?;
+        }
+        solver.change(&o, &c, &locked)
+    };
+    match all() {
+        Ok(true) => {
+            check_locked(&locked, db)?;
+            let mut notes = Vec::new();
+            sets.iter().for_each(|s| s.finish(db, &mut notes));
+            return Ok(Some(notes));
+        }
+        Err(e) if check_locked(&locked, db).is_ok() => eprintln!("{e:#}"),
+        done => drop(done?),
+    }
+    eprintln!("note: this takes more than one transaction");
+    repos.clear();
+    Ok(None)
+}
+
+/// One after the other, so that one that fails does not get in the way of the others. Returns what
+/// did not work.
+pub fn install_in_steps(
+    sets: &[&Set],
+    job: &Job,
+    db: &dyn Database,
+    solver: &dyn Solver,
+    repos: &mut Repos,
+) -> Result<Vec<String>> {
+    let mut notes = Vec::new();
+    for set in sets {
+        let was = db.installed()?;
+        let mut failed = Vec::new();
+        if let Err(e) = install_set(set, job, db, solver, repos, &mut notes, &mut failed) {
+            // Some of it may be there, from an earlier transaction than the one that failed.
+            let partly = if db.installed()? == was { "" } else { "parts of " };
+            failed.push((format!("{partly}{}", set.name()), e));
+        }
+        for (what, e) in failed {
+            if job.cache_only {
+                return Err(e);
+            }
+            // Without a network, nothing says that it would not work later. The whole build
+            // fails then, and is tried again.
+            solver.online().with_context(|| format!("{e:#}"))?;
+            eprintln!("warning: without {what}: {e:#}");
+            notes.push(format!("without {what}"));
+        }
+    }
+    Ok(notes)
 }
 
 fn install_set(
@@ -259,77 +393,59 @@ fn install_set(
     job: &Job,
     db: &dyn Database,
     solver: &dyn Solver,
+    repos: &mut Repos,
     notes: &mut Vec<String>,
     failed: &mut Vec<(String, Error)>,
 ) -> Result<()> {
-    let o = Options {
-        refresh: job.refresh,
-        cache_only: job.cache_only,
-        extra: solver.with_repos(&set.repos),
-    };
-    if !set.repos.is_empty() {
-        solver.repos_added(&o)?;
+    let o = Options { refresh: job.refresh, cache_only: job.cache_only, extra: Vec::new() };
+    let new = repos.add(set)?;
+    let o = repos.options(&o);
+    let ready = if new.is_empty() { Ok(()) } else { solver.repos_added(&o) };
+    if let Err(e) = ready.and_then(|()| install_packages(set, job, db, solver, &o, failed)) {
+        repos.remove(&new);
+        return Err(e);
     }
-    let was = db.installed()?;
-    let replace: Vec<_> = was
-        .keys()
-        .map(|k| package_name(k))
-        .filter(|n| set.replace.iter().any(|p| glob(p, n)))
-        .map(str::to_string)
-        .collect();
-    if !replace.is_empty() {
-        solver.sync(&o, &replace)?;
-    }
-
-    let locked = db.installed()?;
-    // The person at the machine has the last word.
-    let wanted = |v: &[String]| -> Vec<String> {
-        let not = &job.request.override_remove;
-        v.iter().filter(|p| !not.contains(p) && !db.provides(p)).cloned().collect()
-    };
-    let (packages, optional) = (wanted(&set.packages), wanted(&set.optional));
-    let all = [&packages[..], &optional].concat();
-    if !all.is_empty() {
-        if let Err(e) = solver.install(&o, &all, &locked) {
-            if optional.is_empty() || db.installed()? != locked {
-                return Err(e);
-            }
-            eprintln!("{e:#}; installing what is optional separately");
-            if !packages.is_empty() {
-                solver.install(&o, &packages, &locked)?;
-            }
-            for p in optional {
-                let was = db.installed()?;
-                if let Err(e) = solver.install(&o, std::slice::from_ref(&p), &locked) {
-                    if db.installed()? != was {
-                        return Err(e);
-                    }
-                    failed.push((p, e));
-                }
-            }
-        }
-    }
-    let now = db.installed()?;
-    if let Some((k, _)) = locked
-        .iter()
-        .find(|(k, v)| now.get(*k) != Some(v) && (now.contains_key(*k) || !db.disappeared(k)))
-    {
-        bail!("{k} belongs to the base image but the packages for the platform change it");
-    }
-
-    for u in set.enable.iter().filter(|_| !set.packages.iter().any(|p| !db.provides(p))) {
-        // The same as in a scriptlet: only the links are made.
-        let mut c = Command::new("systemctl");
-        c.args(["enable", u]).env("SYSTEMD_OFFLINE", "1");
-        if run_step(&format!("Enabling {u}"), c).is_err() {
-            notes.push(format!("{u} not enabled"));
-        }
-    }
-    for p in set.expect.iter().filter(|p| !Path::new(p).exists()) {
-        eprintln!("warning: {p} is expected on this platform, and not there");
-        notes.push(format!("no {p}"));
-    }
+    set.finish(db, notes);
     Ok(())
+}
+
+fn install_packages(
+    set: &Set,
+    job: &Job,
+    db: &dyn Database,
+    solver: &dyn Solver,
+    o: &Options,
+    failed: &mut Vec<(String, Error)>,
+) -> Result<()> {
+    let replace = set.wanted(&job.request, db)?.replace;
+    if !replace.is_empty() {
+        solver.sync(o, &replace)?;
+    }
+    let locked = db.installed()?;
+    let Wanted { packages, optional, .. } = set.wanted(&job.request, db)?;
+    let all = [&packages[..], &optional].concat();
+    if all.is_empty() {
+        return Ok(());
+    }
+    if let Err(e) = solver.install(o, &all, &locked) {
+        if optional.is_empty() || db.installed()? != locked {
+            return Err(e);
+        }
+        eprintln!("{e:#}; installing what is optional separately");
+        if !packages.is_empty() {
+            solver.install(o, &packages, &locked)?;
+        }
+        for p in optional {
+            let was = db.installed()?;
+            if let Err(e) = solver.install(o, std::slice::from_ref(&p), &locked) {
+                if db.installed()? != was {
+                    return Err(e);
+                }
+                failed.push((p, e));
+            }
+        }
+    }
+    check_locked(&locked, db)
 }
 
 /// `*` stands for any number of characters, everything else for itself.

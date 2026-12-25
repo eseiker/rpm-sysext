@@ -48,17 +48,8 @@ pub trait Solver {
     fn replace(&self, o: &Options, files: &[String]) -> Result<()>;
     /// Add packages without touching the ones in `locked`.
     fn install(&self, o: &Options, specs: &[String], locked: &Pkgs) -> Result<()>;
-    /// `remove` and `install` in one transaction. False, with nothing done, if that is not
-    /// possible. `gone` has to name everything that goes, including dependents.
-    fn swap(
-        &self,
-        _o: &Options,
-        _gone: &[String],
-        _specs: &[String],
-        _locked: &Pkgs,
-    ) -> Result<bool> {
-        Ok(false)
-    }
+    /// All of it in one transaction. False, with nothing done, if that is not possible.
+    fn change(&self, o: &Options, c: &Change, locked: &Pkgs) -> Result<bool>;
     /// The command for `search`, `info`, `list`, `provides`, `repoquery` and `repolist`.
     fn query(&self, verb: &'static str) -> Option<Vec<&'static str>>;
     fn refresh_metadata(&self) -> Result<()>;
@@ -66,6 +57,15 @@ pub trait Solver {
     fn online(&self) -> Result<()> {
         self.refresh_metadata()
     }
+}
+
+/// Several things at once, see `sync`, `remove` and `install`.
+#[derive(Default)]
+pub struct Change {
+    pub sync: Vec<String>,
+    /// Everything that goes, including dependents.
+    pub gone: Vec<String>,
+    pub specs: Vec<String>,
 }
 
 #[derive(Default)]

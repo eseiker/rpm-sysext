@@ -105,6 +105,13 @@ if [[ $kind == dpkg ]]; then
         fail "Mesa is not from backports: $(grep -iE 'warning|error|^E: |backports|depends|without' <<<"$out")"
     ok 'ls /usr/lib/*/dri/asahi_dri.so && ! ls /etc/apt/sources.list.d /etc/apt/preferences.d | grep platform'
 fi
+# Without what cannot be installed, one transaction is enough.
+ok "sed -i /no-such-package/d /etc/sysext-packages.d/test.toml"
+if [[ $kind == pacman ]]; then ok "printf '[[set]]\npackages = [\"dos2unix\"]\n' >/etc/sysext-packages.d/more.toml"; fi
+rs rebuild -y
+has tree
+[[ $(grep -cE ' newly installed, |^:: Processing package changes' <<<"$out") == 1 ]] || fail "not one transaction: $out"
+if [[ $kind == dpkg ]]; then ok "dpkg-query -W -f '\${Version}' libgl1-mesa-dri | grep bpo"; fi
 ok 'rm -r /etc/sysext-packages.d'
 rs rebuild -y
 lacks tree

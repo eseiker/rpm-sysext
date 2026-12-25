@@ -1,5 +1,5 @@
 //! Debian and derivatives.
-use super::{transaction, Options, Solver, CONFIG};
+use super::{transaction, Change, Options, Solver, CONFIG};
 use crate::db::{package_name, Pkgs};
 use crate::platform::Repo;
 use crate::util::*;
@@ -156,15 +156,17 @@ impl Solver for Apt {
         self.run("Installing", "install", o, &["--no-remove".into()], specs)
     }
 
-    fn swap(&self, o: &Options, gone: &[String], specs: &[String], locked: &Pkgs) -> Result<bool> {
+    fn change(&self, o: &Options, c: &Change, locked: &Pkgs) -> Result<bool> {
         Self::lock(locked)?;
-        let gone = gone.iter().map(|g| format!("{g}-"));
+        let gone = c.gone.iter().map(|g| format!("{g}-"));
+        let all: Vec<_> = c.specs.iter().chain(&c.sync).cloned().chain(gone).collect();
+        let extra: &[String] = if c.gone.is_empty() { &["--no-remove".into()] } else { &[] };
         self.run(
-            "Changing",
+            if extra.is_empty() { "Changing" } else { "Installing" },
             "install",
             o,
-            &[],
-            &specs.iter().cloned().chain(gone).collect::<Vec<_>>(),
+            extra,
+            &all,
         )?;
         Ok(true)
     }
