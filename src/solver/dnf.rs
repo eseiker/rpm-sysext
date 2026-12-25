@@ -3,6 +3,7 @@ use crate::db::{self, package_name, Pkgs};
 use crate::platform::Repo;
 use crate::util::*;
 use anyhow::{bail, Result};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -40,17 +41,63 @@ impl Dnf {
         transaction(what, &[self.program, verb], &options, args)
     }
 
-    /// The names of the packages that the repositories have for these.
-    fn find(&self, o: &Options, specs: &[String]) -> Result<String> {
+    /// What dnf has to say about the packages in the repositories.
+    fn ask(&self, o: &Options, options: &[String], args: &[&str]) -> Result<String> {
         let file = "/tmp/rpm-sysext.found";
         let mut c = Command::new("/bin/sh");
-        c.args(["-c", &format!("exec \"$@\" >{file}"), "sh", self.program, "-y", "repoquery"]);
-        if o.cache_only {
-            c.arg("--cacheonly");
-        }
-        c.args(&o.extra).args(["--qf", "%{name}", "--"]).args(specs);
+        c.args(["-c", &format!("exec \"$@\" >{file}"), "sh", self.program, "-y"]);
+        c.args(o.cache_only.then_some("--cacheonly")).args(options).args(args);
         run_step("Looking for packages", c)?;
         Ok(std::fs::read_to_string(file)?)
+    }
+
+    /// The packages that `distro-sync` in dnf 5 would move to: for each one, the newest in the first
+    /// repositories by priority that have it. None if a package is in no repository.
+    fn preferred(&self, o: &Options, names: &[String]) -> Result<Option<Vec<String>>> {
+        #[derive(serde::Deserialize)]
+        struct Repository {
+            id: String,
+            priority: i64,
+            repo_file_path: String,
+        }
+        if names.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        let repos = self.ask(o, &o.extra, &["repo", "info", "--json"])?;
+        let mut levels = BTreeMap::<i64, Vec<String>>::new();
+        for r in serde_json::from_str::<Vec<Repository>>(&repos)? {
+            if !r.repo_file_path.is_empty() {
+                levels.entry(r.priority).or_default().push(r.id);
+            }
+        }
+        // `--repo` takes the place of these.
+        let mut options = o.extra.clone();
+        options.retain(|x| !x.starts_with("--enablerepo=") && !x.starts_with("--disablerepo="));
+        let mut left: Vec<_> = db::host()?
+            .installed()?
+            .into_keys()
+            .filter(|k| names.iter().any(|n| n == package_name(k)))
+            .collect();
+        let mut out = Vec::new();
+        for ids in levels.values() {
+            if left.is_empty() {
+                break;
+            }
+            let repos = format!("--repo={}", ids.join(","));
+            let mut args = vec!["repoquery", &repos, "--latest-limit=1"];
+            args.extend(["--qf", "%{name}.%{arch} %{full_nevra}\\n"]);
+            args.extend(left.iter().map(|k| package_name(k)));
+            let found = self.ask(o, &options, &args)?;
+            let found: BTreeMap<_, _> = found.lines().filter_map(|l| l.split_once(' ')).collect();
+            left.retain(|k| match in_place_of(k, &found) {
+                Some(package) => {
+                    out.push(package.to_string());
+                    false
+                }
+                None => true,
+            });
+        }
+        Ok(left.is_empty().then_some(out))
     }
 
     /// Hide other versions of what the image has from the solver, so that it picks versions
@@ -60,6 +107,17 @@ impl Dnf {
         names.dedup();
         format!("--exclude={}", names.join(","))
     }
+}
+
+/// The package for `key` (name.arch). Between versions, one can turn into `noarch` or back.
+fn in_place_of<'a>(key: &str, found: &BTreeMap<&str, &'a str>) -> Option<&'a str> {
+    let (name, arch) = key.rsplit_once('.')?;
+    let other = match arch {
+        "noarch" => std::env::consts::ARCH,
+        std::env::consts::ARCH => "noarch",
+        _ => return found.get(key).copied(),
+    };
+    found.get(key).or_else(|| found.get(format!("{name}.{other}").as_str())).copied()
 }
 
 impl Solver for Dnf {
@@ -156,14 +214,20 @@ impl Solver for Dnf {
         what[..1].make_ascii_uppercase();
         if self.program == "dnf5" {
             let known = Command::new("dnf5").args(["do", "--help"]).output()?.status.success();
-            // It has no action that goes back to an older version if a repository prefers that.
-            if !known || !sync.is_empty() {
+            if !known {
                 return Ok(false);
             }
-            let mut args = vec!["--action=remove".to_string()];
-            args.extend(gone.iter().cloned());
-            args.push("--action=install".into());
-            args.extend(specs.iter().cloned());
+            // It cannot sync, but takes exact versions, older ones too.
+            let Some(sync) = self.preferred(o, sync)? else {
+                return Ok(false);
+            };
+            let mut args = Vec::new();
+            for (action, names) in [("remove", gone), ("install", &[&sync[..], specs].concat())] {
+                if !names.is_empty() {
+                    args.push(format!("--action={action}"));
+                    args.extend(names.iter().cloned());
+                }
+            }
             self.run_raw(&what, "do", o, &extra, &args)?;
             return Ok(true);
         }
@@ -181,7 +245,9 @@ impl Solver for Dnf {
         }
         let (files, names): (Vec<_>, Vec<_>) = specs.iter().cloned().partition(|s| is_file(s));
         if !names.is_empty() {
-            let found = self.find(o, &names)?;
+            let mut args = vec!["repoquery", "--qf", "%{name}", "--"];
+            args.extend(names.iter().map(String::as_str));
+            let found = self.ask(o, &o.extra, &args)?;
             if let Some(s) = names.iter().find(|s| !found.lines().any(|l| l == *s)) {
                 eprintln!("note: no package is called {s}");
                 return Ok(false);
@@ -222,5 +288,23 @@ impl Solver for Dnf {
         let mut c = Command::new(self.program);
         c.args(["makecache", "--refresh"]);
         run_step("Downloading repository metadata", c)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn noarch_and_back() {
+        let native = format!("a.{}", std::env::consts::ARCH);
+        let found =
+            BTreeMap::from([(native.as_str(), "a-2"), ("b.noarch", "b-2"), ("c.i686", "c-2")]);
+        assert_eq!(in_place_of(&native, &found), Some("a-2"));
+        assert_eq!(in_place_of("a.noarch", &found), Some("a-2"));
+        let b = format!("b.{}", std::env::consts::ARCH);
+        assert_eq!(in_place_of(&b, &found), Some("b-2"));
+        assert_eq!(in_place_of("c.noarch", &found), None);
+        assert_eq!(in_place_of("c.i686", &found), Some("c-2"));
     }
 }
