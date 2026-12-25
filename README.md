@@ -86,6 +86,9 @@ and `/sys` and `/proc/sys` are read-only.
 `--enablerepo`, `--disablerepo` and `--setopt` are remembered for later rebuilds. So is
 `--option=OPTION`, which passes on any option of the package manager.
 
+On a terminal, a line says what is being done, and the output of the package manager only follows
+when it fails. `--verbose` shows all of it, and so does the journal for what runs in the background.
+
 ## Packages for a platform
 
 What the hardware needs is best not left to a list that people edit. Files named `NAME.toml` in

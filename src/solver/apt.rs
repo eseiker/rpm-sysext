@@ -10,6 +10,8 @@ use std::process::Command;
 
 pub struct Apt;
 
+const METADATA: &str = "Downloading package lists";
+
 /// Container images make apt forget everything it downloads. Also, nobody reads changelogs here.
 const OVERRIDES: &str = r#"
 #clear DPkg::Post-Invoke;
@@ -25,14 +27,21 @@ Dpkg::Use-Pty "false";
 "#;
 
 impl Apt {
-    fn run(&self, verb: &str, o: &Options, extra: &[String], specs: &[String]) -> Result<()> {
+    fn run(
+        &self,
+        what: &str,
+        verb: &str,
+        o: &Options,
+        extra: &[String],
+        specs: &[String],
+    ) -> Result<()> {
         let mut options = extra.to_vec();
         if o.cache_only {
             options.push("--no-download".into());
         }
         options.extend(o.extra.iter().cloned());
         let args: Vec<_> = std::iter::once("--".into()).chain(specs.iter().cloned()).collect();
-        transaction(&["apt-get", verb], &options, &args)
+        transaction(&sentence(what, specs), &["apt-get", verb], &options, &args)
     }
 
     /// Make the version that the image has the only acceptable one, so that apt picks versions
@@ -121,7 +130,7 @@ impl Solver for Apt {
     }
 
     fn repos_added(&self, o: &Options) -> Result<()> {
-        if !o.cache_only && transaction(&["apt-get", "update"], &[], &[]).is_err() {
+        if !o.cache_only && transaction(METADATA, &["apt-get", "update"], &[], &[]).is_err() {
             // One dead repository is no reason to stop. If it matters, installing fails.
             eprintln!("warning: some package lists could not be updated");
         }
@@ -129,28 +138,34 @@ impl Solver for Apt {
     }
 
     fn remove(&self, o: &Options, specs: &[String]) -> Result<()> {
-        self.run("remove", o, &[], specs)
+        self.run("Removing", "remove", o, &[], specs)
     }
 
     fn update(&self, o: &Options, names: &[String]) -> Result<()> {
         Self::unlock()?;
-        self.run("install", o, &["--only-upgrade".into()], names)
+        self.run("Updating", "install", o, &["--only-upgrade".into()], names)
     }
 
     fn replace(&self, o: &Options, files: &[String]) -> Result<()> {
         Self::unlock()?;
-        self.run("install", o, &["--allow-downgrades".into()], files)
+        self.run("Replacing", "install", o, &["--allow-downgrades".into()], files)
     }
 
     fn install(&self, o: &Options, specs: &[String], locked: &Pkgs) -> Result<()> {
         Self::lock(locked)?;
-        self.run("install", o, &["--no-remove".into()], specs)
+        self.run("Installing", "install", o, &["--no-remove".into()], specs)
     }
 
     fn swap(&self, o: &Options, gone: &[String], specs: &[String], locked: &Pkgs) -> Result<bool> {
         Self::lock(locked)?;
         let gone = gone.iter().map(|g| format!("{g}-"));
-        self.run("install", o, &[], &specs.iter().cloned().chain(gone).collect::<Vec<_>>())?;
+        self.run(
+            "Changing",
+            "install",
+            o,
+            &[],
+            &specs.iter().cloned().chain(gone).collect::<Vec<_>>(),
+        )?;
         Ok(true)
     }
 
@@ -164,7 +179,9 @@ impl Solver for Apt {
     }
 
     fn refresh_metadata(&self) -> Result<()> {
-        run(Command::new("apt-get").arg("update"))
+        let mut c = Command::new("apt-get");
+        c.arg("update");
+        run_step(METADATA, c)
     }
 
     fn online(&self) -> Result<()> {

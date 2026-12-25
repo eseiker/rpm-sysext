@@ -409,9 +409,8 @@ fn write_image(l: &Layout, work: &Path, build: &str) -> Result<()> {
     }
     // By default blocks are as large as the pages of this kernel, and one with smaller pages could
     // not mount that.
-    run(Command::new("mkfs.erofs")
-        .args(["--quiet", "-zlz4", "-b4096"])
-        .arg(work.join("layer.raw"))
-        .arg(&l.image)
-        .stdout(std::process::Stdio::null()))
+    let mut c = Command::new("mkfs.erofs");
+    c.args(["--quiet", "-zlz4", "-b4096"]).arg(work.join("layer.raw")).arg(&l.image);
+    c.stdout(std::process::Stdio::null());
+    run_step("Writing the layer", c)
 }

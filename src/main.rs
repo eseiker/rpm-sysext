@@ -45,6 +45,17 @@ struct Tx {
     /// Use only cached repository metadata and packages
     #[arg(short = 'C', long)]
     cache_only: bool,
+    /// Show everything that the package manager says
+    #[arg(short, long)]
+    verbose: bool,
+}
+
+impl Tx {
+    fn set_verbose(&self) {
+        if self.verbose {
+            std::env::set_var(VERBOSE, "1");
+        }
+    }
 }
 
 #[derive(Args, Clone, Default)]
@@ -358,6 +369,7 @@ fn privileged(cmd: Cmd) -> Result<()> {
             transact(r, &tx, Mode::Change)
         }
         Cmd::Upgrade { check, bootc, tx } => {
+            tx.set_verbose();
             if bootc && NextImage::upgrade(prepare)? {
                 println!("Reboot to use the new image.");
                 return Ok(());
@@ -560,6 +572,7 @@ fn transact(req: Request, tx: &Tx, mode: Mode) -> Result<()> {
 
 /// `transact` without making this what people asked for.
 fn apply(req: &Request, tx: &Tx, mode: Mode) -> Result<()> {
+    tx.set_verbose();
     if !tx.staged && !tx.dry_run {
         deploy::check_live()?; // before building for minutes
     }

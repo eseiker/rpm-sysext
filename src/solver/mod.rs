@@ -89,17 +89,17 @@ pub fn host() -> Result<&'static dyn Solver> {
     }
 }
 
-/// Run a package manager inside the build sandbox.
 /// Settings that the build makes up for the package manager. In the sandbox only.
 pub const CONFIG: &str = "/run/sysext-solver";
 
-fn transaction(cmd: &[&str], options: &[String], args: &[String]) -> Result<()> {
+/// Run a package manager inside the build sandbox. `what` says what for.
+fn transaction(what: &str, cmd: &[&str], options: &[String], args: &[String]) -> Result<()> {
     // Own pid namespace: scriptlets cannot see or signal host processes, and with /run
     // hidden they cannot talk to the host's systemd either.
     const EXEC: &str =
         "mount --bind /proc/sys /proc/sys && mount -o remount,bind,ro /proc/sys && exec \"$@\"";
-    run(Command::new("unshare")
-        .args(["--pid", "--fork", "--kill-child", "--mount-proc"])
+    let mut c = Command::new("unshare");
+    c.args(["--pid", "--fork", "--kill-child", "--mount-proc"])
         .args(["/bin/sh", "-c", EXEC, "sh"])
         .args(cmd)
         .args(options)
@@ -107,6 +107,7 @@ fn transaction(cmd: &[&str], options: &[String], args: &[String]) -> Result<()> 
         .env("SYSTEMD_OFFLINE", "1")
         .env("DEBIAN_FRONTEND", "noninteractive")
         .env("APT_CONFIG", format!("{CONFIG}/apt.conf"))
-        .env("HOME", "/root"))
-    .map_err(|_| anyhow!("`{} {}` failed", cmd.join(" "), args.join(" ")))
+        .env("PYTHONUNBUFFERED", "1")
+        .env("HOME", "/root");
+    run_step(what, c).map_err(|_| anyhow!("`{} {}` failed", cmd.join(" "), args.join(" ")))
 }
