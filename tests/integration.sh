@@ -29,6 +29,17 @@ refused install -y no-such-package
 refused uninstall -y bash
 ok 'zsh -c true'
 
+step 'short output on a terminal'
+# What is left on the screen in the end.
+on_terminal() { $engine exec -t "$name" rpm-sysext "$@" | sed 's/\r$//; s/.*\r//'; }
+out=$(on_terminal rebuild -n) || fail "rebuild on a terminal: $out"
+grep -q '^Installing zsh, pcsc-lite\.\.\. done' <<<"$out" || fail "no progress: $out"
+! grep -q 'Complete!' <<<"$out" || fail "output of dnf: $out"
+out=$(on_terminal rebuild -nv) || fail "rebuild -v on a terminal: $out"
+grep -q 'Complete!' <<<"$out" || fail "no output of dnf: $out"
+out=$(on_terminal install -n no-such-package) && fail 'installed no-such-package'
+grep -qi 'no match' <<<"$out" || fail "no reason: $out"
+
 step 'units survive a swap of the layer'
 rs install -y tmux httpd
 ok 'systemctl is-active pcscd.socket'

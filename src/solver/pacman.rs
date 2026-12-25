@@ -83,11 +83,11 @@ fn archive(made: i64) -> Vec<String> {
 }
 
 impl Pacman {
-    fn run(&self, verb: &str, o: &Options, specs: &[String]) -> Result<()> {
+    fn run(&self, what: &str, verb: &str, o: &Options, specs: &[String]) -> Result<()> {
         let mut options = vec![format!("--config={CONFIG}/pacman.conf"), "--noconfirm".to_string()];
         options.extend(o.extra.iter().cloned());
         let args: Vec<_> = std::iter::once("--".into()).chain(specs.iter().cloned()).collect();
-        transaction(&["pacman", verb], &options, &args)
+        transaction(&sentence(what, specs), &["pacman", verb], &options, &args)
     }
 }
 
@@ -159,21 +159,26 @@ impl Solver for Pacman {
         if sections(&conf).len() > 1 {
             let path = format!("{CONFIG}/sync.conf");
             fs::write(&path, conf)?;
-            transaction(&["pacman", "-Sy"], &[format!("--config={path}")], &[])?;
+            transaction(
+                "Downloading package databases",
+                &["pacman", "-Sy"],
+                &[format!("--config={path}")],
+                &[],
+            )?;
         }
         Ok(())
     }
 
     fn remove(&self, o: &Options, specs: &[String]) -> Result<()> {
-        self.run("-Rc", o, specs)
+        self.run("Removing", "-Rc", o, specs)
     }
 
     fn update(&self, o: &Options, names: &[String]) -> Result<()> {
-        self.run("-S", o, names)
+        self.run("Updating", "-S", o, names)
     }
 
     fn replace(&self, o: &Options, files: &[String]) -> Result<()> {
-        self.run("-U", o, files)
+        self.run("Replacing", "-U", o, files)
     }
 
     fn install(&self, o: &Options, specs: &[String], _locked: &Pkgs) -> Result<()> {
@@ -182,11 +187,11 @@ impl Solver for Pacman {
         let (files, names): (Vec<_>, Vec<_>) =
             specs.iter().cloned().partition(|s| s.starts_with('/'));
         if !files.is_empty() {
-            self.run("-U", o, &files)?;
+            self.run("Installing", "-U", o, &files)?;
         }
         if !names.is_empty() {
             let o = Options { extra: [&["--needed".into()], &o.extra[..]].concat(), ..*o };
-            self.run("-S", &o, &names)?;
+            self.run("Installing", "-S", &o, &names)?;
         }
         Ok(())
     }

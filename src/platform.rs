@@ -320,7 +320,8 @@ fn install_set(
     for u in set.enable.iter().filter(|_| !set.packages.iter().any(|p| !db.provides(p))) {
         // The same as in a scriptlet: only the links are made.
         let mut c = Command::new("systemctl");
-        if run(c.args(["enable", u]).env("SYSTEMD_OFFLINE", "1")).is_err() {
+        c.args(["enable", u]).env("SYSTEMD_OFFLINE", "1");
+        if run_step(&format!("Enabling {u}"), c).is_err() {
             notes.push(format!("{u} not enabled"));
         }
     }

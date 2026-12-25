@@ -2,10 +2,12 @@ use anyhow::{bail, Context, Result};
 use sha2::{Digest, Sha256};
 use std::ffi::OsStr;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{IsTerminal, Read, Write};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::mpsc::{channel, RecvTimeoutError};
+use std::time::{Duration, Instant};
 
 /// Run a command, inheriting stdio, and fail if it fails.
 pub fn run(cmd: &mut Command) -> Result<()> {
@@ -14,6 +16,78 @@ pub fn run(cmd: &mut Command) -> Result<()> {
         bail!("{} failed ({st})", cmd.get_program().to_string_lossy());
     }
     Ok(())
+}
+
+/// In the environment, for the build runs in a process of its own.
+pub const VERBOSE: &str = "SYSEXT_VERBOSE";
+
+/// Run a command that has a lot to say. On a terminal this is one line about what it does, and
+/// the rest only follows if it fails. Everywhere else, the log gets everything.
+pub fn run_step(what: &str, mut cmd: Command) -> Result<()> {
+    if !std::io::stderr().is_terminal() || std::env::var_os(VERBOSE).is_some() {
+        return run(&mut cmd);
+    }
+    let program = cmd.get_program().to_string_lossy().into_owned();
+    let (from, to) = nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC)?;
+    cmd.stdin(Stdio::null()).stdout(to.try_clone()?).stderr(to);
+    let start = Instant::now();
+    let mut child = cmd.spawn().with_context(|| format!("running {program}"))?;
+    drop(cmd); // and with it our end for writing
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        let (mut from, mut buf) = (fs::File::from(from), [0; 4096]);
+        while let Ok(n @ 1..) = from.read(&mut buf) {
+            if tx.send(buf[..n].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+    let mut said = Vec::new();
+    loop {
+        // Without wrapping, the terminal cuts the line where it ends.
+        eprint!(
+            "\r\x1b[?7l{what}... {}s  \x1b[2m{}\x1b[0m\x1b[K\x1b[?7h",
+            start.elapsed().as_secs(),
+            last_line(&said)
+        );
+        match rx.recv_timeout(Duration::from_secs(1)) {
+            Ok(more) => said.extend(more),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    let st = child.wait()?;
+    let done = if st.success() { "done" } else { "failed" };
+    eprintln!("\r{what}... {done}\x1b[K");
+    if !st.success() {
+        std::io::stderr().write_all(&said)?;
+        bail!("{program} failed ({st})");
+    }
+    Ok(())
+}
+
+/// The last complete line with words in it, fit to be shown.
+fn last_line(said: &[u8]) -> String {
+    let end = said.iter().rposition(|b| b"\r\n".contains(b)).unwrap_or(0);
+    said[..end]
+        .rsplit(|b| b"\r\n".contains(b))
+        .map(|l| String::from_utf8_lossy(l))
+        .find(|l| l.chars().any(char::is_alphanumeric))
+        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+        .unwrap_or_default()
+        .replace(char::is_control, "")
+}
+
+/// `verb` and what it is about, without going on forever.
+pub fn sentence(verb: &str, names: &[String]) -> String {
+    const MOST: usize = 4;
+    let short = |n: &String| n.rsplit('/').next().unwrap_or(n).to_string();
+    let some: Vec<_> = names.iter().take(MOST).map(short).collect();
+    let more = match names.len().saturating_sub(MOST) {
+        0 => String::new(),
+        n => format!(" and {n} more"),
+    };
+    format!("{verb} {}{more}", some.join(", "))
 }
 
 /// Run a command where failure is only worth a warning.
@@ -160,4 +234,19 @@ pub fn confirm(q: &str) -> Result<bool> {
     let mut s = String::new();
     std::io::stdin().read_line(&mut s)?;
     Ok(matches!(s.trim(), "y" | "Y" | "yes"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lines() {
+        assert_eq!(last_line(b""), "");
+        assert_eq!(last_line(b"one\n (1/4): a.rpm  1 kB/s\n=====\n\n(2/"), "(1/4): a.rpm 1 kB/s");
+        assert_eq!(last_line(b"10%\r20%\r30"), "20%");
+        let names = ["a", "/x/b.rpm", "c", "d", "e", "f"].map(String::from);
+        assert_eq!(sentence("Installing", &names), "Installing a, b.rpm, c, d and 2 more");
+        assert_eq!(sentence("Installing", &names[..1]), "Installing a");
+    }
 }
