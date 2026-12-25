@@ -212,7 +212,11 @@ fn scan_usr(l: &Layout, m: &mut Manifest, db: &dyn Database) -> Result<()> {
             }
         }
     }
-    if usr.join("lib/modules").exists() {
+    if let Ok(rd) = fs::read_dir(usr.join("lib/modules")) {
+        // The boot loader never sees what a layer has, so these would only make it large.
+        for e in rd {
+            let _ = fs::remove_file(e?.path().join("initramfs.img"));
+        }
         eprintln!("warning: the layer contains kernel modules; the initramfs is not rebuilt");
     }
     Ok(())
