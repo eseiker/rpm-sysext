@@ -135,9 +135,9 @@ from a boot loader that starts stock images on its own kernel. As with systemd, 
   takes packages from backports.
 
 Everything goes into one transaction, together with what people asked for. If that does not work,
-or with `replace` and dnf 5, there is one for each set, which shows what to leave out. If the
-packages that people asked for stop the build, there is still a layer with the ones for
-the platform, and the rest is tried again. `override remove` also works on these packages.
+there is one for each set, which shows what to leave out. If the packages that people asked for stop
+the build, there is still a layer with the ones for the platform, and the rest is tried again.
+`override remove` also works on these packages.
 `repo` does not work on Arch Linux.
 
 ## For installers

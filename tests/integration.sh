@@ -305,12 +305,10 @@ platform ''
 at_once override remove -y nano
 ok 'rpm -q words dos2unix platform-test zsh tmux && ! rpm -q nano'
 rs override reset -y nano
-if ! box test -e /usr/bin/dnf5; then
-    platform 'replace = ["nan*"]'
-    at_once rebuild -y
-    ok 'rpm -q words dos2unix platform-test zsh tmux'
-    [[ $(box rpm -q --qf '%{VERSION}' nano) == 0.1 ]] || fail 'nano was not replaced'
-fi
+platform 'replace = ["nan*"]'
+at_once rebuild -y
+ok 'rpm -q words dos2unix platform-test zsh tmux'
+[[ $(box rpm -q --qf '%{VERSION}' nano) == 0.1 ]] || fail 'nano was not replaced'
 ok 'mkdir -p /etc/sysext-packages.d && ln -s /dev/null /etc/sysext-packages.d/test.toml'
 rs uninstall -y tmux
 no 'rpm -q words'
