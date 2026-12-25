@@ -1,12 +1,12 @@
 //! Builds a generation. Runs in a child process because it rearranges its own mounts.
-use crate::db::{self, package_name, Database, Pkgs};
+use crate::db::{self, check_locked, Database, Pkgs};
 use crate::next::NextImage;
-use crate::platform::Platform;
+use crate::platform::{self, Platform, Repos};
 use crate::sandbox::{self, Image, Layout};
 use crate::solver::{self, Options, Solver};
 use crate::state::*;
 use crate::util::*;
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
@@ -24,6 +24,16 @@ pub struct Job {
     pub cache_only: bool,
     /// Build for this image instead of the running one.
     pub next: Option<NextImage>,
+}
+
+impl Job {
+    pub fn options(&self) -> Options {
+        Options {
+            refresh: self.refresh,
+            cache_only: self.cache_only,
+            extra: self.request.solver_options.clone(),
+        }
+    }
 }
 
 /// Files whose lines are merged by key instead of being replaced.
@@ -58,11 +68,7 @@ pub fn main(work: &Path) -> Result<()> {
 
     let before = db.installed()?;
     let r = &job.request;
-    let o = Options {
-        refresh: job.refresh,
-        cache_only: job.cache_only,
-        extra: r.solver_options.clone(),
-    };
+    let o = job.options();
     fs::create_dir_all(solver::CONFIG)?;
     solver.prepare(&o, &base_id).context("setting up the package manager")?;
     // What the image has by itself is not installed again.
@@ -72,36 +78,36 @@ pub fn main(work: &Path) -> Result<()> {
         r.local.iter().map(|(name, f)| (name.clone(), format!("/var/lib/{}/local/{f}", tool())));
     let (mut there, mut missing): (Vec<_>, Vec<_>) =
         packages.chain(local).partition(|(name, _)| in_image(name));
-    let notes = platform.install(&job, db, solver).context("packages for the platform")?;
-    let base = db.installed()?;
-
-    // An image update may have dropped the package on its own.
-    let remove: Vec<_> = r.override_remove.iter().filter(|p| db.provides(p)).cloned().collect();
+    let provided =
+        |v: &[String]| -> Vec<String> { v.iter().filter(|p| db.provides(p)).cloned().collect() };
     let (files, names): (Vec<_>, Vec<_>) =
         r.override_replace.iter().cloned().partition(|s| s.starts_with('/'));
-    let specs = |v: Vec<(String, String)>| v.into_iter().map(|(_, spec)| spec).collect::<Vec<_>>();
+    let specs = |v: &[(String, String)]| v.iter().map(|(_, s)| s.clone()).collect::<Vec<_>>();
 
-    // What the image ships and nobody asked to change stays as it is.
-    let mut locked = base.clone();
-    let mut removed = remove.is_empty();
-    if !removed && !missing.is_empty() && names.is_empty() && files.is_empty() {
-        let gone = db.with_dependents(&remove)?;
-        locked.retain(|k, _| !gone.contains(package_name(k)));
-        let gone: Vec<_> = gone.into_iter().collect();
-        removed = match solver.swap(&o, &gone, &specs(missing.clone()), &locked) {
-            // For example when a requested package brings a removed one back.
-            Err(e) if db.installed()? == base => {
-                eprintln!("{e:#}; removing and installing separately");
-                false
-            }
-            r => r?,
-        };
-        if removed {
-            missing.clear();
+    let sets = platform.sets(db);
+    let mut repos = Repos::new(&platform, solver);
+    // An image update may have dropped the package on its own.
+    let remove = provided(&r.override_remove);
+    let at_once = match r.override_replace.is_empty() {
+        true => {
+            let specs = specs(&missing);
+            platform::install_at_once(&sets, &remove, &specs, &job, db, solver, &mut repos)?
         }
-    }
-    if !removed {
+        false => None,
+    };
+    let done = at_once.is_some();
+    let notes = match at_once {
+        Some(notes) => notes,
+        None => platform::install_in_steps(&sets, &job, db, solver, &mut repos)
+            .context("packages for the platform")?,
+    };
+    let o = repos.options(&o);
+    // At this point, this may also be something that the packages for the platform need.
+    let remove = provided(&r.override_remove);
+    if !remove.is_empty() {
         solver.remove(&o, &remove)?;
+    } else if done {
+        missing.clear();
     }
     if !names.is_empty() {
         solver.update(&o, &names)?;
@@ -109,25 +115,18 @@ pub fn main(work: &Path) -> Result<()> {
     if !files.is_empty() {
         solver.replace(&o, &files)?;
     }
-    if !removed || !names.is_empty() || !files.is_empty() {
-        locked = db.installed()?;
-    }
     // A package can be removed from the image and requested for the layer.
-    missing.extend(there.iter().filter(|(name, _)| !in_image(name)).cloned());
+    missing.extend(there.iter().cloned());
+    missing.retain(|(name, _)| !in_image(name));
     there.retain(|(name, _)| in_image(name));
     if !missing.is_empty() {
-        solver.install(&o, &specs(missing), &locked)?;
+        let locked = db.installed()?;
+        solver.install(&o, &specs(&missing), &locked)?;
+        check_locked(&locked, db)?;
     }
+    repos.clear();
     let inactive = there.into_iter().map(|(_, s)| s.rsplit("/local/").next().unwrap_or(&s).into());
     let after = db.installed()?;
-    for (k, v) in &locked {
-        if after.get(k) != Some(v) && (after.contains_key(k) || !db.disappeared(k)) {
-            bail!(
-                "{k} belongs to the base image but the transaction would change it; use `override`"
-            );
-        }
-    }
-
     let packages = diff(&before, &after);
     let mut m = Manifest {
         base_id,

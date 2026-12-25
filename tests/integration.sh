@@ -281,6 +281,36 @@ no 'command -v zsh'
 ok 'mv /root/request.json /var/lib/rpm-sysext/'
 ok "$rebuild"
 ok 'zsh -c true && tmux -V && rpm -q words'
+# Nothing is in the way of a single transaction.
+at_once() {
+    rs "$@"
+    [[ $(grep -cx 'Running transaction' <<<"$out") == 1 ]] || fail "not one transaction: $out"
+}
+platform() {
+    box sh -c 'printf "%s\n" "$1" >/run/sysext-packages.d/test.toml' sh '
+[[set]]
+packages = ["words"]
+optional = ["dos2unix"]
+
+[[set]]
+repos = ["platform-test"]
+packages = ["platform-test"]
+'"$1"'
+[repo.platform-test]
+baseurl = "file:///platform-test"
+gpgcheck = 0
+priority = 50'
+}
+platform ''
+at_once override remove -y nano
+ok 'rpm -q words dos2unix platform-test zsh tmux && ! rpm -q nano'
+rs override reset -y nano
+if ! box test -e /usr/bin/dnf5; then
+    platform 'replace = ["nan*"]'
+    at_once rebuild -y
+    ok 'rpm -q words dos2unix platform-test zsh tmux'
+    [[ $(box rpm -q --qf '%{VERSION}' nano) == 0.1 ]] || fail 'nano was not replaced'
+fi
 ok 'mkdir -p /etc/sysext-packages.d && ln -s /dev/null /etc/sysext-packages.d/test.toml'
 rs uninstall -y tmux
 no 'rpm -q words'

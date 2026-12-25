@@ -75,6 +75,19 @@ pub fn host() -> Result<&'static dyn Database> {
     bail!("the base image has no package database (rpm and pacman: in /usr; dpkg: also in /var)")
 }
 
+/// What the image ships and nobody asked to change stays as it is.
+pub fn check_locked(locked: &Pkgs, db: &dyn Database) -> Result<()> {
+    let now = db.installed()?;
+    for (k, v) in locked {
+        if now.get(k) != Some(v) && (now.contains_key(k) || !db.disappeared(k)) {
+            bail!(
+                "{k} belongs to the base image but the transaction would change it; use `override`"
+            );
+        }
+    }
+    Ok(())
+}
+
 pub fn package_name(key: &str) -> &str {
     key.rsplit_once('.').map_or(key, |(n, _)| n)
 }
