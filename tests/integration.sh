@@ -249,7 +249,10 @@ no 'rpm -q telnet'
 ok 'rpm -q platform-test && systemctl is-enabled platform-test && ! ls /etc/yum.repos.d | grep platform'
 ok 'timeout 20 sh -c "until systemctl is-active platform-test; do sleep 1; done"'
 [[ $(box rpm -q --qf '%{VERSION}' nano) == 0.1 ]] || fail 'nano is not from the repository for the platform'
-# File managers do not list the layer as a volume.
+# The layer needs no loop device, unless something else merges it. Then file managers do not list it.
+no 'cat /sys/class/block/loop*/loop/backing_file | grep /lib/rpm-sysext/'
+no 'test -e /run/extensions/rpm-sysext || grep /run/rpm-sysext/mounts /proc/self/mountinfo'
+ok 'systemctl reload systemd-sysext && zsh -c true'
 ok 'test -e /var/lib/extensions/rpm-sysext.raw || exit 0 # a directory
     for l in /sys/class/block/loop*/loop/backing_file; do
         grep /lib/rpm-sysext/ "$l" || continue

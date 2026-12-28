@@ -71,6 +71,8 @@ check systemctl is-active pcscd.socket
 check test ! -e /run/rpm-sysext/stale
 check none "$(systemctl show -P ExecMainStartTimestamp rpm-sysext-rebuild)"
 check rpm-sysext status
+check none "$(grep -h /lib/rpm-sysext/ /sys/class/block/loop*/loop/backing_file)"
+check none "$(grep /run/rpm-sysext/mounts /proc/self/mountinfo)"
 check test "$(stat -c %C /usr/bin/zsh)" = system_u:object_r:shell_exec_t:s0
 check test "$(stat -c %C /var/lib)" = system_u:object_r:var_lib_t:s0
 check none "$(restorecon -Rnv /etc /var/lib/rpm-sysext/generations/*/manifest.json)"

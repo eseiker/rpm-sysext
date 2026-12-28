@@ -6,6 +6,7 @@ use crate::state::*;
 use crate::util::*;
 use crate::{etc, sandbox};
 use anyhow::{bail, Context, Result};
+use nix::mount::{mount, umount2, MntFlags, MsFlags};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs;
@@ -238,9 +239,51 @@ pub fn usroverlay(end: bool) -> Result<()> {
 /// Reload, not restart: that swaps the merged tree in one step. With a restart, systemd
 /// re-reads units while they are gone and running sockets from the layer lose their fds.
 fn refresh() -> Result<()> {
-    run(Command::new("systemctl").args(["reload-or-restart", "systemd-sysext.service"]))
-        .context("merging extensions")
-        .inspect_err(|_| remount_modules())
+    let _ = mount_layer();
+    let merged =
+        run(Command::new("systemctl").args(["reload-or-restart", "systemd-sysext.service"]))
+            .context("merging extensions")
+            .inspect_err(|_| remount_modules());
+    unmount_layer();
+    merged
+}
+
+fn mounted_layer() -> PathBuf {
+    Path::new("/run/extensions").join(tool())
+}
+
+/// systemd puts an image on a loop device, which GNOME Disks and `lsblk` then show. Since Linux
+/// 6.12 EROFS needs none, so offer the mounted image while extensions are merged. The merged tree
+/// keeps it afterwards. If this fails, systemd takes the image itself.
+fn mount_layer() -> Result<()> {
+    unmount_layer();
+    let image = fs::canonicalize(Path::new(EXTENSIONS).join(format!("{}.raw", tool())))?;
+    let id = image.parent().and_then(Path::file_name).context("not a generation")?;
+    let dir = mounts().join(id).join(tool());
+    fs::create_dir_all(&dir)?;
+    let flags = MsFlags::MS_RDONLY | MsFlags::MS_NOSUID | MsFlags::MS_NODEV;
+    mount(Some(&image), &dir, Some("erofs"), flags, None::<&str>)?;
+    // Not if we have mounts of our own, which systemd does not see.
+    if !Path::new("/proc/1/root").join(dir.strip_prefix("/")?).join("usr").exists() {
+        bail!("not visible to systemd");
+    }
+    let link = mounted_layer();
+    fs::create_dir_all(link.parent().unwrap())?;
+    Ok(std::os::unix::fs::symlink(dir, link)?)
+}
+
+fn unmount_layer() {
+    let _ = fs::remove_file(mounted_layer());
+    for e in fs::read_dir(mounts()).into_iter().flatten().flatten() {
+        let dir = e.path().join(tool());
+        let _ = umount2(&dir, MntFlags::MNT_DETACH);
+        let _ = fs::remove_dir(&dir);
+        let _ = fs::remove_dir(e.path());
+    }
+}
+
+fn mounts() -> PathBuf {
+    Path::new("/run").join(tool()).join("mounts")
 }
 
 /// Tell the running system about it.
@@ -389,10 +432,12 @@ pub fn boot_select() -> Result<()> {
             base.id
         );
     }
+    let _ = mount_layer();
     Ok(())
 }
 
 pub fn boot_units() -> Result<()> {
+    unmount_layer();
     remount_modules();
     if let Some(m) = merged_generation()? {
         if !m.udev_rules.is_empty() {
