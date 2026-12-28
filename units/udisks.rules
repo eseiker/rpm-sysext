@@ -1,0 +1,4 @@
+# Layers, and the next image while its layer is built: nothing to show in a file manager. udisks sees
+# them as not mounted, because their mounts are private. The kernel leaves out /var
+# where that is a mount.
+SUBSYSTEM=="block", KERNEL=="loop*", ATTR{loop/backing_file}=="*/lib/@TOOL@/*|*/composefs/*", ENV{UDISKS_IGNORE}="1"

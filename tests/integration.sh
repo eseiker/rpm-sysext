@@ -249,6 +249,12 @@ no 'rpm -q telnet'
 ok 'rpm -q platform-test && systemctl is-enabled platform-test && ! ls /etc/yum.repos.d | grep platform'
 ok 'timeout 20 sh -c "until systemctl is-active platform-test; do sleep 1; done"'
 [[ $(box rpm -q --qf '%{VERSION}' nano) == 0.1 ]] || fail 'nano is not from the repository for the platform'
+# File managers do not list the layer as a volume.
+ok 'test -e /var/lib/extensions/rpm-sysext.raw || exit 0 # a directory
+    for l in /sys/class/block/loop*/loop/backing_file; do
+        grep /lib/rpm-sysext/ "$l" || continue
+        udevadm test --action=change "${l%/loop/backing_file}" 2>&1 | grep UDISKS_IGNORE=1; exit
+    done; losetup -a; exit 1'
 # The same without a layer from before: programs that run already have the files of the image.
 ok 'printf "[Service]\nExecStart=sleep infinity\n" >/run/systemd/system/display-manager.service
     systemctl daemon-reload && systemctl start display-manager'
@@ -324,5 +330,5 @@ left=$(diff <(echo "$before") <(etc) | grep '^[<>]' |
 
 step 'self-uninstall'
 rs self-uninstall -y
-ok 'test ! -e /var/lib/rpm-sysext && ! ls /etc/systemd/system | grep rpm-sysext'
+ok 'test ! -e /var/lib/rpm-sysext && ! ls /etc/systemd/system /etc/udev/rules.d | grep rpm-sysext'
 printf '\nAll good.\n'
