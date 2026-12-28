@@ -509,12 +509,26 @@ pub fn take_over() -> Result<()> {
         fs::write(&p, text.replace("@TOOL@", tool()))?;
         files.push(p);
     }
+    let rules = udev_rules();
+    fs::create_dir_all(rules.parent().unwrap())?;
+    fs::write(&rules, include_str!("../units/udisks.rules").replace("@TOOL@", tool()))?;
+    files.push(rules.to_string_lossy().into_owned());
     restorecon(&files);
+    reload_loop_rules();
     run(Command::new("systemctl").arg("daemon-reload"))?;
     run(Command::new("systemctl")
         .args(["enable", "--quiet", "systemd-sysext.service"])
         .args(ENABLED.map(unit)))?;
     run(Command::new("systemctl").arg("start").args(RUNNING.map(unit)))
+}
+
+fn udev_rules() -> PathBuf {
+    format!("/etc/udev/rules.d/90-{}.rules", tool()).into()
+}
+
+fn reload_loop_rules() {
+    try_run("udevadm", ["control", "--reload"]);
+    try_run("udevadm", ["trigger", "--subsystem-match=block", "--sysname-match=loop*"]);
 }
 
 const UNITS: [(&str, &str); 6] = [
@@ -549,6 +563,8 @@ pub fn self_uninstall() -> Result<()> {
     }
     let _ = fs::remove_dir_all(cli_extension());
     refresh()?;
+    let _ = fs::remove_file(udev_rules());
+    reload_loop_rules();
     try_run("systemctl", ["daemon-reload"]);
     fs::remove_dir_all(root(""))?;
     println!("Removed.");
