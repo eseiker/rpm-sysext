@@ -15,7 +15,7 @@ Summary:        Package layering for bootc hosts, built on dnf and systemd-sysex
 
 # Including the crates that are linked in
 License:        (Apache-2.0 OR MIT) AND MIT AND (Unlicense OR MIT) AND (Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT)
-URL:            https://github.com/eseiker/rpm-sysext
+URL:            https://github.com/psboot-dev/rpm-sysext
 Source0:        %{name}-%{version}.tar.gz
 Source1:        %{name}-%{version}-vendor.tar.gz
 
