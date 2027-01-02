@@ -76,11 +76,14 @@ struct DnfOpts {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Show layers, requested packages and overrides
+    /// Show the layer in use, the one for the next boot and the one to roll back to
     Status {
+        /// Show all generations that are kept
+        #[arg(long)]
+        all: bool,
         #[arg(long)]
         json: bool,
-        /// Also list dependencies
+        /// Also list dependencies, and requests that the base image satisfies
         #[arg(short, long)]
         verbose: bool,
     },
@@ -315,7 +318,7 @@ fn real_main() -> Result<()> {
     // The same program under the name that fits the system.
     let cli = Cli::command().name(tool()).bin_name(tool());
     match Cli::from_arg_matches(&cli.get_matches())?.cmd {
-        Cmd::Status { json, verbose } => status(json, verbose),
+        Cmd::Status { all, json, verbose } => status(all, json, verbose),
         Cmd::Search(p) => passthrough("search", p),
         Cmd::Info(p) => passthrough("info", p),
         Cmd::List(p) => passthrough("list", p),
@@ -986,7 +989,29 @@ fn print_changes(a: &PkgDiff, b: &PkgDiff) -> bool {
     d != PkgDiff::default()
 }
 
-fn status(json: bool, verbose: bool) -> Result<()> {
+/// What `rpm-ostree status` has: what boots next, what is live, and what `rollback` goes back to.
+fn relevant<'a>(gens: &'a [Manifest], st: &State, merged: Option<u64>) -> Vec<&'a Manifest> {
+    let get = |id: Option<u64>| gens.iter().find(|m| Some(m.id) == id);
+    let current = get(st.current);
+    let back = gens.iter().find(|m| current.is_none_or(|c| m.base_id == c.base_id && m.id < c.id));
+    let mut out: Vec<&Manifest> = Vec::new();
+    for m in [get(st.prepared.as_ref().map(|p| p.id)), current, get(merged), back] {
+        out.extend(m.filter(|m| !out.iter().any(|o| o.id == m.id)));
+    }
+    out
+}
+
+/// One line for all packages with the same change.
+fn grouped<'a>(pkgs: impl Iterator<Item = (&'a String, String)>) -> Vec<String> {
+    let mut by_change = std::collections::BTreeMap::<String, Vec<&str>>::new();
+    for (key, change) in pkgs {
+        let name = key.rsplit_once('.').map_or(key.as_str(), |(name, _)| name);
+        by_change.entry(change).or_default().push(name);
+    }
+    by_change.into_iter().map(|(change, names)| format!("{} {change}", names.join(" "))).collect()
+}
+
+fn status(all: bool, json: bool, verbose: bool) -> Result<()> {
     let st = State::load()?;
     let req = Request::load()?;
     let gens = generations()?;
@@ -1009,12 +1034,16 @@ fn status(json: bool, verbose: bool) -> Result<()> {
             "idle"
         }
     );
-    if gens.is_empty() {
+    let shown = if all { gens.iter().collect() } else { relevant(&gens, &st, merged) };
+    if shown.is_empty() {
         println!("No layers. Use `{} install PACKAGE`.", tool());
         return Ok(());
     }
     println!("Generations:");
-    for m in &gens {
+    for (i, m) in shown.into_iter().enumerate() {
+        if i > 0 {
+            println!();
+        }
         let cur = Some(m.id) == st.current;
         let live = merged == Some(m.id);
         let date = chrono::DateTime::from_timestamp(m.created, 0)
@@ -1026,7 +1055,7 @@ fn status(json: bool, verbose: bool) -> Result<()> {
             _ if st.prepared.as_ref().is_some_and(|p| p.id == m.id) => " (for the next image)",
             _ => "",
         };
-        println!("{} {}{note}  {date}", if cur { "●" } else { " " }, m.id);
+        println!("{} {}{note}  {date}", if live { "●" } else { " " }, m.id);
         let row = |k: &str, v: Vec<String>| {
             if !v.is_empty() {
                 println!("{k:>24}: {}", v.join(" "));
@@ -1037,7 +1066,9 @@ fn status(json: bool, verbose: bool) -> Result<()> {
             |v: Vec<String>| v.into_iter().filter(|p| !m.inactive.contains(p)).collect::<Vec<_>>();
         row("LayeredPackages", active(m.request.packages.clone()));
         row("LocalPackages", active(m.request.local.values().cloned().collect()));
-        row("InactiveRequests", m.inactive.clone());
+        if verbose {
+            row("InactiveRequests", m.inactive.clone());
+        }
         row("PlatformPackages", m.platform.sets.iter().map(platform::Set::name).collect());
         row("PlatformFiles", m.platform.files.clone());
         for n in &m.notes {
@@ -1049,14 +1080,19 @@ fn status(json: bool, verbose: bool) -> Result<()> {
                 vec!["not (all of) what was requested, see `journalctl -u '*-sysext-*'`".into()],
             );
         }
-        row(
-            "RemovedBasePackages",
-            m.packages.removed.iter().map(|(k, v)| format!("{k}-{v}")).collect(),
-        );
-        row(
-            "ReplacedBasePackages",
-            m.packages.changed.iter().map(|(k, (a, b))| format!("{k} {a} -> {b}")).collect(),
-        );
+        let removed = grouped(m.packages.removed.iter().map(|(k, v)| (k, v.clone())));
+        let replaced = m.packages.changed.iter().map(|(k, (a, b))| (k, format!("{a} -> {b}")));
+        for (key, lines) in
+            [("RemovedBasePackages", removed), ("ReplacedBasePackages", grouped(replaced))]
+        {
+            for (i, line) in lines.into_iter().enumerate() {
+                println!(
+                    "{:>24}{} {line}",
+                    if i == 0 { key } else { "" },
+                    if i == 0 { ":" } else { " " }
+                );
+            }
+        }
         if verbose {
             row("Installed", m.packages.added.iter().map(|(k, v)| format!("{k}-{v}")).collect());
         }
@@ -1089,4 +1125,32 @@ fn db(cmd: DbCmd) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_shows_what_matters_now() {
+        let gens: Vec<Manifest> = [(9, "b"), (8, "a"), (7, "a"), (6, "b"), (5, "a")]
+            .map(|(id, base)| Manifest { id, base_id: base.into(), ..Default::default() })
+            .into();
+        let ids = |current, merged| {
+            let st = State { current, ..Default::default() };
+            relevant(&gens, &st, merged).iter().map(|m| m.id).collect::<Vec<_>>()
+        };
+        assert_eq!(ids(Some(8), Some(8)), [8, 7]);
+        assert_eq!(ids(Some(8), Some(7)), [8, 7]);
+        assert_eq!(ids(Some(5), Some(8)), [5, 8]); // `rollback 5 --staged`
+        assert_eq!(ids(Some(9), Some(9)), [9, 6]);
+        assert_eq!(ids(None, None), [9]);
+    }
+
+    #[test]
+    fn same_changes_are_one_line() {
+        let pkgs = ["a.x86_64", "b.noarch", "c.d.x86_64"].map(String::from);
+        let lines = grouped(pkgs.iter().zip(["1 -> 2", "1 -> 3", "1 -> 2"].map(String::from)));
+        assert_eq!(lines, ["a c.d 1 -> 2", "b 1 -> 3"]);
+    }
 }
