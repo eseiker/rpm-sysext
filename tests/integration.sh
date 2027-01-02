@@ -338,11 +338,11 @@ ok 'systemctl start rpm-sysext-prepare && rpm -q platform-test'
 ok 'cp /var/platform/b.rpm /run/sysext-packages.d/ && cp /var/platform/b.toml /run/sysext-packages.d/kernel.toml'
 reselect
 no 'test -e /run/rpm-sysext/stale'
-ok 'rpm -q nano-default-editor zsh && ! rpm -q platform-test && test ! -s /usr/bin/nano-default-editor'
+ok 'rpm -q nano-default-editor-0.1 zsh && ! rpm -q platform-test && test ! -s /usr/bin/nano-default-editor'
 
 step 'reset leaves /etc as it was'
 rs reset -y
-ok 'rpm -q nano && ! rpm -q nano-default-editor' # no layer only for that
+ok 'rpm -q nano && ! rpm -q nano-default-editor-0.1' # no layer only for that
 no 'command -v zsh || test -e /usr/sbin/httpd'
 # Accounts and shells stay on purpose, and so does the file edited above.
 left=$(diff <(echo "$before") <(etc) | grep '^[<>]' |
