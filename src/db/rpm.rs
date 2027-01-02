@@ -62,6 +62,19 @@ impl Database for Rpm {
             && (ask(&["-q", spec]) || ask(&["-q", "--whatprovides", spec]))
     }
 
+    fn record(&self, gone: &[&str], files: &[PathBuf]) -> Result<()> {
+        let rpm = |action| {
+            let mut c = Command::new("rpm");
+            c.args([action, "--justdb", "--nodeps", "--noscripts", "--notriggers"]);
+            c
+        };
+        if !gone.is_empty() {
+            run(rpm("-e").arg("--allmatches").args(gone))?;
+        }
+        // The header of a package is enough, but has the digest and the signature of all of it.
+        run(rpm("-i").args(["--nodigest", "--nosignature"]).args(files))
+    }
+
     fn with_dependents(&self, specs: &[String]) -> Result<BTreeSet<String>> {
         let mut names = BTreeSet::new();
         for s in specs {

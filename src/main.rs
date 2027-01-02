@@ -729,7 +729,7 @@ fn prepare(next: NextImage) -> Result<()> {
     let mut failed = None;
     let id = match generations()?.into_iter().find(|m| for_image(m) && m.request == request) {
         Some(m) => {
-            println!("Generation {} already fits the staged image.", m.id);
+            println!("Generation {} already fits the next start.", m.id);
             m.id
         }
         None => {
@@ -773,26 +773,37 @@ fn prepare(next: NextImage) -> Result<()> {
     st.prepared = Some(Prepared { image: next, id });
     st.save()?;
     prune(2)?;
-    println!("Generation {id} is ready for the next image.");
+    println!("Generation {id} is ready for the next start.");
     // It has not got everything, so this is not over.
     failed.map_or(Ok(()), Err)
 }
 
-/// Which staged image has no layer because building one failed.
+/// What the next start has that this one does not: an image, other files for the platform, or both.
+fn next_start() -> Result<Option<(NextImage, deploy::Base)>> {
+    let next = match NextImage::staged()? {
+        Some(n) => n,
+        None if platform::will_change()? => NextImage::Booted,
+        None => return Ok(None),
+    };
+    let base = deploy::base(Some(&next))?;
+    Ok(Some((next, base)))
+}
+
+/// What has no layer because building one failed.
 fn failed_flag() -> PathBuf {
     Path::new("/run").join(tool()).join("prepare-failed")
 }
 
 fn prepare_staged() -> Result<()> {
-    let Some(mut next) = NextImage::staged()? else {
+    let Some(mut next) = next_start()? else {
         println!("No new image is staged.");
         return Ok(());
     };
     loop {
-        let done = prepare(next.clone());
+        let done = prepare(next.0.clone());
         // Another one may have been staged meanwhile. systemd does not watch the path while the
         // service that it starts is running.
-        match NextImage::staged()? {
+        match next_start()? {
             Some(n) if n != next => next = n,
             _ => {
                 let flag = failed_flag();
@@ -812,11 +823,11 @@ fn prepare_staged() -> Result<()> {
 /// ready. What failed before is not worth the wait.
 fn finish() -> Result<()> {
     let state = Command::new("systemctl").arg("is-system-running").output()?;
-    if state.stdout.trim_ascii() != b"stopping" || !next::is_staged() {
+    if state.stdout.trim_ascii() != b"stopping" || !changes_next()? {
         return Ok(());
     }
     let _lock = lock()?;
-    if NextImage::staged()? == read_json(&failed_flag())? {
+    if next_start()? == read_json(&failed_flag())? {
         println!("No layer for the next image, building it failed before.");
         return Ok(());
     }
@@ -826,10 +837,14 @@ fn finish() -> Result<()> {
 /// One package that does not install should not take down what the hardware needs.
 const PLATFORM_ONLY: &str = "Building a layer with only the packages for this platform.";
 
+fn changes_next() -> Result<bool> {
+    Ok(next::is_staged() || platform::will_change()?)
+}
+
 /// After a change, the layer built ahead no longer has what was asked for.
 fn prepare_again() {
-    if next::is_staged() {
-        println!("The layer for the staged image is updated in the background.");
+    if changes_next().unwrap_or(false) {
+        println!("The layer for the next start is updated in the background.");
         try_run(
             "systemctl",
             ["start".into(), "--no-block".into(), deploy::unit("prepare.service")],
@@ -887,15 +902,19 @@ fn rebuild() -> Result<()> {
 
 fn rollback(to: Option<u64>, live: bool) -> Result<()> {
     let st = State::load()?;
-    let base = deploy::base(None)?.id;
+    let base = deploy::base(None)?;
     let target = match to {
         Some(id) => load_generation(id)?,
         None => generations()?
             .into_iter()
-            .find(|m| m.base_id == base && st.current.is_none_or(|c| m.id < c))
+            .find(|m| {
+                m.base_id == base.id
+                    && m.platform.records() == base.platform.records()
+                    && st.current.is_none_or(|c| m.id < c)
+            })
             .context("no older generation for this base image")?,
     };
-    if target.base_id != base {
+    if target.base_id != base.id {
         bail!("generation {} was built for another base image", target.id);
     }
     if let Some(c) = st.current_manifest()? {
@@ -993,7 +1012,11 @@ fn print_changes(a: &PkgDiff, b: &PkgDiff) -> bool {
 fn relevant<'a>(gens: &'a [Manifest], st: &State, merged: Option<u64>) -> Vec<&'a Manifest> {
     let get = |id: Option<u64>| gens.iter().find(|m| Some(m.id) == id);
     let current = get(st.current);
-    let back = gens.iter().find(|m| current.is_none_or(|c| m.base_id == c.base_id && m.id < c.id));
+    let back = gens.iter().find(|m| {
+        current.is_none_or(|c| {
+            m.base_id == c.base_id && m.platform.records() == c.platform.records() && m.id < c.id
+        })
+    });
     let mut out: Vec<&Manifest> = Vec::new();
     for m in [get(st.prepared.as_ref().map(|p| p.id)), current, get(merged), back] {
         out.extend(m.filter(|m| !out.iter().any(|o| o.id == m.id)));

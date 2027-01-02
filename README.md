@@ -78,7 +78,7 @@ and `/sys` and `/proc/sys` are read-only.
 | `usroverlay` | same: `/usr` is writable until the next boot, or `usroverlay --end` |
 | `db list`, `db diff` | same, between generations |
 | `refresh-md` | same (`makecache`) |
-| | `prepare` builds the layer for the staged image by hand |
+| | `prepare` builds the layer for the staged image, or a changed platform, by hand |
 | | `copr enable`, `disable`, `remove`, `list`; also `install --copr OWNER/PROJECT PKG` |
 | `search` | same, plus `info`, `list`, `provides`, `repoquery`, `repolist` from dnf |
 
@@ -125,6 +125,14 @@ from a boot loader that starts stock images on its own kernel. As with systemd, 
   the image already has stays as it is; use `replace` for another version.
 * `replace` takes these packages of the image from the repositories instead: from the ones that
   dnf prefers (`priority`), even if they are older.
+* `record` is for what the platform has put in place by itself, such as the kernel that runs: RPM
+  files next to this one, of which the headers are enough. In a layer's package database they are
+  installed, and the packages that `unrecord` names are not, whose files stay. So what depends on
+  the kernel gets the right one, for example the `-devel` package that DKMS needs. A record alone
+  takes no layer.
+* `next`, above the sets, is the path of the file that is going to be in the place of this one at
+  the next start, when an update of the platform has put it there. `prepare` uses it, also if no
+  image is staged.
 * `enable` is for units without a preset. `expect` names files that should be there in the end;
   `status` shows the ones that are not.
 * `repo` tables are what dnf has in `yum.repos.d`. These repositories are used for the sets that

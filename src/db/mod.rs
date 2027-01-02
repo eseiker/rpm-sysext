@@ -7,7 +7,7 @@
 use crate::sandbox::{Image, Layout};
 use anyhow::{bail, Result};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 mod dpkg;
 mod pacman;
@@ -44,6 +44,10 @@ pub trait Database: Sync {
     }
     /// Does an installed package satisfy this request? Patterns are left to the solver.
     fn provides(&self, spec: &str) -> bool;
+    /// Only in the database: these packages are gone, and the ones in these files installed.
+    fn record(&self, _gone: &[&str], _files: &[PathBuf]) -> Result<()> {
+        bail!("not with this package manager")
+    }
     /// The names of the installed packages behind these requests and of all that need them.
     fn with_dependents(&self, specs: &[String]) -> Result<BTreeSet<String>>;
     /// The package, with version, that a file is from.
