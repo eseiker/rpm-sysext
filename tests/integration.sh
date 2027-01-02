@@ -325,8 +325,24 @@ rs uninstall -y tmux
 no 'rpm -q words'
 ok 'rm -r /etc/sysext-packages.d /run/sysext-packages.d'
 
+step 'a package that is only recorded, and another one at the next start'
+# Stands in for a boot loader's kernel. Its program is not there, the one of nano stays.
+ok 'record() { printf "next = \"/var/platform/b.toml\"\n[[set]]\nrecord = [\"$1.rpm\"]\nunrecord = [\"nan*\"]\n"; }
+    mkdir -p /run/sysext-packages.d /var/platform && cd /run/sysext-packages.d &&
+    cp "$(ls /platform-test/*/platform-test-0*.rpm)" a.rpm && record a >kernel.toml &&
+    cd /var/platform && cp "$(ls /platform-test/*/nano-default-editor-0*.rpm)" b.rpm && record b >b.toml'
+reselect
+ok "$rebuild"
+ok 'rpm -q platform-test zsh && ! rpm -q nano && test -x /usr/bin/nano && ! test -e /usr/bin/platform-test'
+ok 'systemctl start rpm-sysext-prepare && rpm -q platform-test'
+ok 'cp /var/platform/b.rpm /run/sysext-packages.d/ && cp /var/platform/b.toml /run/sysext-packages.d/kernel.toml'
+reselect
+no 'test -e /run/rpm-sysext/stale'
+ok 'rpm -q nano-default-editor zsh && ! rpm -q platform-test && test ! -s /usr/bin/nano-default-editor'
+
 step 'reset leaves /etc as it was'
 rs reset -y
+ok 'rpm -q nano && ! rpm -q nano-default-editor' # no layer only for that
 no 'command -v zsh || test -e /usr/sbin/httpd'
 # Accounts and shells stay on purpose, and so does the file edited above.
 left=$(diff <(echo "$before") <(etc) | grep '^[<>]' |

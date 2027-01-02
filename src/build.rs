@@ -53,11 +53,12 @@ pub fn main(work: &Path) -> Result<()> {
         }
     }
     let image = match &job.next {
-        Some(n) => Image::unpacked(n.mount(work)?),
+        Some(n) => n.open(work)?,
         None => Image::booted(&work.join("booted"))?,
     };
     let base_id = sandbox::base_id(&image)?;
-    let platform = Platform::load(&image)?;
+    let platform = Platform::load(&image, job.next.is_some())?;
+    platform.sets.iter().try_for_each(|s| s.keep_records(work))?;
     let (db, solver) = (db::host()?, solver::host()?);
     let l = sandbox::setup(work, solver.caches(), &image)?;
     db.stage(&image, &l)?;
@@ -85,6 +86,7 @@ pub fn main(work: &Path) -> Result<()> {
     let specs = |v: &[(String, String)]| v.iter().map(|(_, s)| s.clone()).collect::<Vec<_>>();
 
     let sets = platform.sets(db);
+    sets.iter().try_for_each(|s| s.write_records(work, db))?;
     let mut repos = Repos::new(&platform, solver);
     // An image update may have dropped the package on its own.
     let remove = provided(&r.override_remove);

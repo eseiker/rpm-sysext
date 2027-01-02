@@ -47,6 +47,14 @@ pub struct Set {
     pub optional: Vec<String>,
     /// Packages of the image to take from the repositories instead.
     pub replace: Vec<String>,
+    /// Package files next to the one that names them, whose contents the platform has put in place
+    /// by itself, such as the kernel that runs: they only go into the package database.
+    pub record: Vec<String>,
+    /// Packages of the image that those stand in for. They leave the database, their files stay.
+    pub unrecord: Vec<String>,
+    /// Where the files in `record` are.
+    #[serde(skip)]
+    dir: PathBuf,
     /// Units to enable.
     pub enable: Vec<String>,
     /// Files that have to be there in the end, or something is wrong.
@@ -66,6 +74,8 @@ pub struct When {
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct File {
+    /// The file that is going to be in the place of this one at the next start.
+    next: Option<PathBuf>,
     set: Vec<Set>,
     repo: BTreeMap<String, BTreeMap<String, toml::Value>>,
 }
@@ -112,38 +122,104 @@ impl Os {
 
 impl Set {
     pub fn name(&self) -> String {
-        [&self.replace[..], &self.packages, &self.optional].concat().join(" ")
+        [&self.replace[..], &self.packages, &self.optional, &self.record].concat().join(" ")
     }
 
     fn check(&self) -> Result<()> {
-        let names = [&self.packages, &self.optional, &self.replace, &self.enable, &self.repos];
+        let names = [
+            &self.packages,
+            &self.optional,
+            &self.replace,
+            &self.record,
+            &self.unrecord,
+            &self.enable,
+            &self.repos,
+        ];
         for n in names.into_iter().flatten() {
             if n.is_empty() || n.starts_with(['-', '/']) || n.contains([',', '\n']) {
                 bail!("bad name `{n}`");
             }
         }
+        if let Some(r) = self.record.iter().find(|r| r.contains('/')) {
+            bail!("`{r}` is not next to this file");
+        }
         Ok(())
+    }
+
+    /// Nothing to put into a layer, only something to know if there is one.
+    fn is_record(&self) -> bool {
+        !self.record.is_empty()
+            && [&self.packages, &self.optional, &self.replace].iter().all(|v| v.is_empty())
+    }
+
+    /// Copy the files to record, before the sandbox hides them.
+    pub fn keep_records(&self, work: &Path) -> Result<()> {
+        for r in &self.record {
+            let from = self.dir.join(r);
+            fs::create_dir_all(work.join(RECORDS))?;
+            fs::copy(&from, work.join(RECORDS).join(r))
+                .with_context(|| format!("reading {}", from.display()))?;
+        }
+        Ok(())
+    }
+
+    pub fn write_records(&self, work: &Path, db: &dyn Database) -> Result<()> {
+        if self.record.is_empty() {
+            return Ok(());
+        }
+        let installed = db.installed()?;
+        let names = installed.keys().map(|k| package_name(k));
+        let gone: Vec<_> = names.filter(|n| self.unrecord.iter().any(|p| glob(p, n))).collect();
+        let files: Vec<_> = self.record.iter().map(|r| work.join(RECORDS).join(r)).collect();
+        db.record(&gone, &files).with_context(|| format!("recording {}", self.record.join(" ")))
     }
 }
 
+const RECORDS: &str = "records";
+
+/// The files for an image by name, /etc before /run before /usr/lib.
+fn files(image: &Path) -> Result<BTreeMap<OsString, PathBuf>> {
+    let mut files = BTreeMap::new();
+    for d in [image.join("usr/lib"), "/run".into(), "/etc".into()] {
+        let Ok(rd) = fs::read_dir(d.join(DIR)) else { continue };
+        for e in rd {
+            let e = e?;
+            if e.path().extension().is_some_and(|x| x == "toml") {
+                files.insert(e.file_name(), e.path());
+            }
+        }
+    }
+    Ok(files)
+}
+
+/// The one that is going to be in the place of this file, if it is there already.
+fn next_of(p: &Path) -> Option<PathBuf> {
+    let file: File = toml::from_str(&fs::read_to_string(p).ok()?).ok()?;
+    file.next.filter(|n| n.exists())
+}
+
+/// Will the files of the running system be others at the next start?
+pub fn will_change() -> Result<bool> {
+    let differs = |p: &PathBuf| next_of(p).is_some_and(|n| fs::read(n).ok() != fs::read(p).ok());
+    Ok(files(Path::new("/"))?.values().any(differs))
+}
+
 impl Platform {
+    /// A record alone takes no layer.
     pub fn is_empty(&self) -> bool {
-        self.sets.is_empty()
+        self.sets.iter().all(Set::is_record)
+    }
+
+    pub fn records(&self) -> Vec<&String> {
+        self.sets.iter().flat_map(|s| &s.record).collect()
     }
 
     /// Like systemd does it: by name, /etc before /run before /usr/lib, and a link to /dev/null
-    /// or an empty file turns one off.
-    pub fn load(image: &Image) -> Result<Self> {
-        let dirs = [image.root.join("usr/lib"), "/run".into(), "/etc".into()];
-        let mut files: BTreeMap<OsString, PathBuf> = BTreeMap::new();
-        for d in dirs {
-            let Ok(rd) = fs::read_dir(d.join(DIR)) else { continue };
-            for e in rd {
-                let e = e?;
-                if e.path().extension().is_some_and(|x| x == "toml") {
-                    files.insert(e.file_name(), e.path());
-                }
-            }
+    /// or an empty file turns one off. With `next`, as they are going to be at the next start.
+    pub fn load(image: &Image, next: bool) -> Result<Self> {
+        let mut files = files(&image.root)?;
+        if next {
+            files.values_mut().for_each(|p| *p = next_of(p).unwrap_or_else(|| p.clone()));
         }
         let mut all = Platform::default();
         if files.is_empty() {
@@ -159,8 +235,10 @@ impl Platform {
         for (name, p) in files {
             // One bad file is no reason to go without the others, or without what people asked for.
             match fs::read_to_string(&p).map_err(Into::into).and_then(|t| Self::parse(&t, &os)) {
-                Ok(one) if one.is_empty() => {}
-                Ok(one) => {
+                Ok(one) if one.sets.is_empty() => {}
+                Ok(mut one) => {
+                    let dir = p.parent().unwrap();
+                    one.sets.iter_mut().for_each(|s| s.dir = dir.into());
                     all.files.push(name.to_string_lossy().into_owned());
                     all.sets.extend(one.sets);
                     all.repos.extend(one.repos);
@@ -507,6 +585,16 @@ priority = 50
     }
 
     #[test]
+    fn a_record_takes_no_layer() {
+        let parse = |t: &str| Platform::parse(t, &Os::parse("ID=fedora\n")).unwrap();
+        let record = "[[set]]\nrecord = [\"kernel-1.rpm\"]\nunrecord = [\"kernel\"]\n";
+        let p = parse(record);
+        assert!(p.is_empty() && p.records() == ["kernel-1.rpm"]);
+        assert_ne!(p, parse(&record.replace("-1", "-2")));
+        assert!(!parse(&format!("{record}[[set]]\npackages = [\"words\"]\n")).is_empty());
+    }
+
+    #[test]
     fn globs() {
         assert!(glob("mesa-*", "mesa-dri-drivers") && glob("*-libs", "mesa-libs"));
         assert!(glob("mesa-lib*-devel", "mesa-libGL-devel") && glob("a", "a"));
@@ -520,5 +608,6 @@ priority = 50
         assert!(parse("[[set]]\nrepos = [\"a\"]\n[repo.a]\nx = \"1\\n[b]\"\n").is_err());
         assert_eq!(parse("[[set]]\nfuture = 1\nwhen.arch = \"none\"\n").unwrap().sets, []);
         assert!(parse("").unwrap().is_empty());
+        assert!(parse("[[set]]\nrecord = [\"../a.rpm\"]\n").is_err());
     }
 }

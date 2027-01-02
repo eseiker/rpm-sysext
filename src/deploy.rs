@@ -27,7 +27,7 @@ fn packaged() -> PathBuf {
 }
 
 /// What an image says about the layers for it.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Base {
     pub id: String,
     pub platform: Platform,
@@ -42,19 +42,21 @@ pub fn base(next: Option<&NextImage>) -> Result<Base> {
 
 pub fn print_base(next: &str) -> Result<()> {
     sandbox::enter_private_mounts()?;
-    let image = match serde_json::from_str::<Option<NextImage>>(next)? {
+    sandbox::reveal_base()?;
+    let next: Option<NextImage> = serde_json::from_str(next)?;
+    let image = match &next {
         None => {
-            sandbox::reveal_base()?;
             // Not in /var, which this must work without in early boot.
             Image::booted(&Path::new("/run").join(tool()).join("booted"))?
         }
         Some(n) => {
             let work = root("work");
             fs::create_dir_all(&work)?;
-            Image::unpacked(n.mount(&work)?)
+            n.open(&work)?
         }
     };
-    let base = Base { id: sandbox::base_id(&image)?, platform: Platform::load(&image)? };
+    let base =
+        Base { id: sandbox::base_id(&image)?, platform: Platform::load(&image, next.is_some())? };
     println!("{}", serde_json::to_string(&base)?);
     Ok(())
 }

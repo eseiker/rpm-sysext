@@ -1,4 +1,5 @@
 //! The image that boots next, as staged by `bootc upgrade` or `bootc switch`.
+use crate::sandbox::Image;
 use crate::util::*;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -19,6 +20,8 @@ pub enum NextImage {
     Tree(PathBuf),
     /// The metadata image of a composefs root; file contents are in the repository.
     Composefs(PathBuf),
+    /// The one that runs now, but with other files for the platform.
+    Booted,
 }
 
 pub fn is_staged() -> bool {
@@ -74,12 +77,21 @@ impl NextImage {
         Ok(true)
     }
 
+    /// In a private mount namespace, after `reveal_base`.
+    pub fn open(&self, work: &Path) -> Result<Image> {
+        match self {
+            Self::Booted => Image::booted(&work.join("booted")),
+            _ => Ok(Image::unpacked(self.mount(work)?)),
+        }
+    }
+
     /// Make the root of the image available read-only below `work`. Call this in a private
     /// mount namespace.
     pub fn mount(&self, work: &Path) -> Result<PathBuf> {
         let image = match self {
             Self::Tree(p) => return Ok(p.clone()),
             Self::Composefs(p) => p,
+            Self::Booted => return Ok("/".into()),
         };
         let (meta, root) = (work.join("next.meta"), work.join("next"));
         // <repository>/images/<id>
