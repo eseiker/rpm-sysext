@@ -62,6 +62,8 @@ ok 'zsh -c true && rpm -q zsh pcsc-lite tmux'
 [[ $(grep -cx 'Running transaction' <<<"$out") == 1 ]] || fail "not one transaction: $out"
 rs rollback
 ok 'test -x /usr/bin/nano && rpm -q nano'
+ok 'test "$(rpm-sysext status | grep -c Base:)" = 2 && test "$(rpm-sysext status --all | grep -c Base:)" -gt 2'
+ok 'rpm-sysext status | grep "^● .*(live)"'
 refused rollback 999
 # Removed from the image, but requested for the layer or needed by something that is.
 rs override remove -y nano --install nano

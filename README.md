@@ -73,7 +73,7 @@ and `/sys` and `/proc/sys` are read-only.
 | `install`, `uninstall` (`remove`) | same; changes are live at once, `--staged` waits for a reboot |
 | `upgrade` | same, for the layer; `--check` only looks. `--bootc` runs `bootc upgrade` first; the new image is only used once its layer is built |
 | `override remove`, `replace`, `reset` | same |
-| `rollback`, `reset`, `cleanup`, `status` | same; `rollback N` picks a generation |
+| `rollback`, `reset`, `cleanup`, `status` | same; `rollback N` picks a generation, `status --all` lists them |
 | `apply-live` | same, after `--staged` |
 | `usroverlay` | same: `/usr` is writable until the next boot, or `usroverlay --end` |
 | `db list`, `db diff` | same, between generations |
